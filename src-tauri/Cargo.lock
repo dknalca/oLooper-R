@@ -2755,7 +2755,7 @@ dependencies = [
 
 [[package]]
 name = "olooper"
-version = "0.8.1"
+version = "0.8.1-R"
 dependencies = [
  "base64 0.22.1",
  "cpal",
