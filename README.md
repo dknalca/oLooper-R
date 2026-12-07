@@ -2,7 +2,16 @@
 
 Prototipo de reproductor y biblioteca de loops con interfaz nativa Slint y núcleo Rust. La integración con Tablist utiliza un auxiliar Wry con un webview para App Check; no requiere Tauri ni React.
 
-![Biblioteca y reproductor de oLooper-R](docs/screenshots/slint-biblioteca-0.9.png)
+![Biblioteca, forma de onda y marcadores CUE](docs/screenshots/slint-waveform-cue.png)
+
+<details>
+<summary>Más capturas: audio, MIDI y atajos</summary>
+
+| Salida de audio | Asignación MIDI | Atajos |
+| --- | --- | --- |
+| ![Configuración de salida de audio](docs/screenshots/slint-audio.png) | ![Ventana de asignación MIDI](docs/screenshots/slint-midi.png) | ![Atajos de teclado](docs/screenshots/slint-atajos.png) |
+
+</details>
 
 ## Descarga
 
@@ -78,4 +87,4 @@ El código de oLooper-R se publica bajo la [licencia MIT](LICENSE). Slint se uti
 
 Los documentos y decisiones anteriores son registros históricos y pueden describir la arquitectura React/Tauri retirada. El [README anterior](docs/README-tauri-historico.md) se conserva como referencia histórica, no como instrucciones vigentes.
 
-<a href="https://slint.dev/"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="120"></a>
+<a href="https://slint.dev/"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="70"></a>
