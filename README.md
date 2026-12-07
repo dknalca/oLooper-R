@@ -87,4 +87,3 @@ El código de oLooper-R se publica bajo la [licencia MIT](LICENSE). Slint se uti
 
 Los documentos y decisiones anteriores son registros históricos y pueden describir la arquitectura React/Tauri retirada. El [README anterior](docs/README-tauri-historico.md) se conserva como referencia histórica, no como instrucciones vigentes.
 
-<a href="https://slint.dev/"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="70"></a>
