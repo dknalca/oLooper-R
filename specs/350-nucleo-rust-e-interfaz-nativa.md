@@ -180,3 +180,7 @@ decidir una cola con garantías de vaciado. Cifras y comandos reproducibles en
 pendientes.
 
 La interfaz MIDI admite hasta dos mensajes por acción de una misma entrada, para controles equivalentes de dos decks. Las preferencias existentes siguen siendo legibles; los mapas portables con dos mensajes utilizan versión 2, que los importadores antiguos pueden rechazar. Está pendiente la prueba con un controlador físico y no se admiten dos entradas MIDI simultáneas.
+
+## Nota de la versión 0.9.0: detección de BPM
+
+El estimador para loops 4/4 sigue usando la duración para proponer BPM. Suaviza los ataques vecinos, reduce el peso de correlaciones calculadas con menos de dos períodos de solapamiento y prioriza el pulso directo ante evidencias indirectas a mitad o doble tempo. Esto tolera pequeñas variaciones de ejecución y reduce el peso de coincidencias aisladas. Las pruebas sintéticas no sustituyen una comprobación con los loops que produjeron errores.

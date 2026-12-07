@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "olooper-core"
-version = "0.8.1-R"
+version = "0.9.0"
 dependencies = [
  "base64",
  "cpal",

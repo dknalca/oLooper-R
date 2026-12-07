@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "olooper-core"
-version = "0.8.1-R"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "cpal",
@@ -2242,7 +2242,7 @@ dependencies = [
 
 [[package]]
 name = "olooper-tablist-wry"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "olooper-core",
  "reqwest",

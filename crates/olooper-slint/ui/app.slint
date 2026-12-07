@@ -272,7 +272,7 @@ component AppHeader inherits Rectangle {
         padding: 0px; padding-left: 14px; spacing: 8px; alignment: start;
         Image { source: @image-url("icons/app.png"); width: 24px; height: 24px; }
         Cell { text: "oLooper"; color: Theme.text; font-size: 14px; font-weight: 700; }
-        Cell { text: "v0.8.1 · Slint"; font-size: 10px; }
+        Cell { text: "v0.9.0 · Slint"; font-size: 10px; }
         Action { text: "Biblioteca…"; enabled: !root.importing; clicked => { root.choose-library(); } }
         Action { text: "Crear…"; enabled: !root.importing; clicked => { root.create-library(); } }
         Action { text: root.importing ? "Importando…" : "Importar archivos"; enabled: root.library-open && !root.importing; clicked => { root.import-files(); } }

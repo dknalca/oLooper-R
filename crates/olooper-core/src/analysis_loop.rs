@@ -90,6 +90,16 @@ fn envelopes(
             });
             previous_energy = energy;
         }
+        // Spread an attack by one bin on either side. Drum layers and swung
+        // performances rarely place corresponding attacks in the exact same
+        // five-millisecond bin, even when the loop duration is exact.
+        let mut previous = 0.0;
+        for index in 0..envelope.len() {
+            let current = envelope[index];
+            let next = envelope.get(index + 1).copied().unwrap_or_default();
+            envelope[index] = (previous + 2.0 * current + next) * 0.25;
+            previous = current;
+        }
         let mean = envelope.iter().sum::<f32>() / envelope.len() as f32;
         for value in &mut envelope {
             *value -= mean;
@@ -114,7 +124,11 @@ fn correlations(
         let mut sum = 0.0;
         let mut minimum = 1.0f64;
         for window in windows {
-            let support = super::autocorr(window, lag);
+            // A high correlation over less than two periods can come from
+            // just one matching attack near the ends of a short loop.
+            let overlap = window.len().saturating_sub(lag);
+            let coverage = (overlap as f64 / (2 * lag) as f64).min(1.0);
+            let support = super::autocorr(window, lag) * coverage;
             sum += support;
             minimum = minimum.min(support);
         }
@@ -225,7 +239,10 @@ pub(super) fn estimate(buf: &LoopBuffer, cancelled: &impl Fn() -> bool) -> Optio
             Family {
                 odd_bars,
                 representative,
-                support: representative.support.max(octave_support),
+                // Indirect evidence alone should not beat a well-supported
+                // competing pulse. For example, a correlation every three
+                // beats is not as strong as a match at the displayed tempo.
+                support: representative.support.max(octave_support * 0.75),
                 octave_support,
             }
         })

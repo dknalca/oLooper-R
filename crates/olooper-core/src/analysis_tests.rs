@@ -167,6 +167,31 @@ fn exact_loop_durations_recover_fractional_tempi_at_multiple_rates_and_lengths()
 }
 
 #[test]
+fn loop_tempo_handles_small_timing_variations_and_offbeat_hits() {
+    let rate = 8000;
+    let bpm = 93.7;
+    let beat_frames = f64::from(rate) * 60.0 / bpm;
+    let mut samples = vec![0; (beat_frames * 12.0).round() as usize];
+    let mut timing = 12u32;
+    for beat in 0..12 {
+        for (subdivision, amplitude) in [(0.0, 20_000.0), (0.63, 7000.0)] {
+            timing = timing.wrapping_mul(1664525).wrapping_add(1013904223);
+            let jitter = ((timing >> 16) % 131) as isize - 65;
+            let start = ((beat as f64 + subdivision) * beat_frames).round() as isize + jitter;
+            let level = amplitude + f64::from(timing % 8000);
+            for tail in 0..80 {
+                if let Some(sample) = samples.get_mut((start + tail) as usize) {
+                    *sample = (level * (-0.08 * tail as f64).exp()) as i16;
+                }
+            }
+        }
+    }
+    // The unfiltered correlation selected 124.9 BPM (four bars instead of three).
+    let result = estimate_loop(&buf_from_mono(samples, rate));
+    assert_eq!(result.bpm, bpm, "{result:?}");
+}
+
+#[test]
 fn three_and_five_bar_phrases_can_override_the_power_of_two_prior() {
     for (bpm, bars) in [(90.0, 3), (100.0, 5), (128.0, 3)] {
         let result = estimate_loop(&perfect_loop(bpm, bars, 44100, false));
