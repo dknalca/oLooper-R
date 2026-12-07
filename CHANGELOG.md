@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.9.0 — oLooper-R
+
+- Replace the former React/Tauri application with a native Slint interface, a
+  shared Rust core and a Wry Tablist helper. The helper still uses a webview
+  for App Check; it does not bypass the service's protections.
+- Publish an unsigned, unnotarized Intel macOS build. Windows, physical MIDI
+  devices and audio routing require separate validation.
+- Improve automatic loop BPM estimates with onset smoothing and more cautious
+  scoring; manual BPM values remain protected. See the
+  [current documentation](docs/README.md) for features and limitations.
+
+The following entries describe the earlier React/Tauri application and are
+retained for historical reference; they do not imply feature parity in Slint.
+
 ## 0.8.1
 
 - Reduce redundant catalog, cover, polling and waveform work with bounded caches,

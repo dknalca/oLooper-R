@@ -1,5 +1,11 @@
 # macOS Release
 
+> **Historical instructions:** these commands packaged the removed Tauri app and
+> are not valid for the current Slint/Wry application. See the [README](../README.md)
+> and the [documentation index](README.md) for the current state. The unsigned
+> distribution decision in [ADR 0026](adr/0026-unsigned-macos-distribution.md)
+> remains applicable.
+
 Create an unsigned Universal 2 macOS image locally (Intel x86_64 and Apple
 Silicon arm64):
 

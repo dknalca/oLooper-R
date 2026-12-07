@@ -1,5 +1,9 @@
 # Codebase and maintenance guide
 
+> **Historical guide:** this describes the former React/Tauri application, not
+> the current oLooper-R repository. The referenced source paths and commands may
+> no longer exist. Start with the [current documentation index](README.md).
+
 This guide is an orientation map for contributors, not a replacement for the
 feature specifications or architecture decisions. For product behavior, see
 [`specs/`](../specs/); for decisions and their rationale, see [`docs/adr/`](adr/).

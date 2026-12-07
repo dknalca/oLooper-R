@@ -69,7 +69,8 @@ cargo test --locked --manifest-path crates/olooper-tablist-wry/Cargo.toml
 La aplicación sigue siendo experimental. MIDI, dispositivos de audio y Windows requieren validación física. Los paquetes macOS no están firmados ni notarizados. No existen actualmente flujos de publicación automatizados.
 
 Para más detalles sobre funciones, seguridad y limitaciones, consulta
-[el prototipo Slint](docs/prototipo-slint.md).
+[el prototipo Slint](docs/prototipo-slint.md) y el
+[índice de documentación](docs/README.md).
 
 El código de oLooper-R se publica bajo la [licencia MIT](LICENSE). Slint se utiliza bajo su [licencia royalty-free para aplicaciones de escritorio](https://github.com/slint-ui/slint/blob/v1.12.1/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md). Las demás dependencias conservan sus propias licencias.
 

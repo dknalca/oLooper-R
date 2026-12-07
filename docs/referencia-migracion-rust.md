@@ -1,5 +1,10 @@
 # Referencia inicial de migración a Rust
 
+> **Registro histórico de la migración:** los apartados siguientes describen
+> etapas anteriores, no el estado actual. La aplicación ya utiliza Slint y un
+> auxiliar Wry; React y Tauri se retiraron del repositorio. Consulta el
+> [índice de documentación](README.md) y el [prototipo actual](prototipo-slint.md).
+
 ## Estado actual: extracción de los trabajadores
 
 La cola y el despacho de importaciones SWF/EXE, audio personalizado y Tablist, sus informes parciales y recuperación ante pánico están en `olooper_core::import_jobs`. El procesamiento de reanálisis por lotes está en `olooper_core::bpm_jobs`. Tauri conserva la emisión de eventos y el proveedor de Tablist: la consulta protegida todavía utiliza un webview oculto para Firebase App Check y las descargas siguen usando las validaciones del adaptador. Un frontend nativo necesita implementar un proveedor compatible; no se ha demostrado una alternativa sin webview.

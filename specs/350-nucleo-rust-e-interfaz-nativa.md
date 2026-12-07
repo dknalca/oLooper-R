@@ -1,5 +1,12 @@
 # oLooper-R: núcleo Rust independiente y transición a una interfaz nativa
 
+> **Nota de lectura:** este documento conserva el plan y las decisiones de
+> transición como registro histórico; las tablas y estados de cada etapa no son
+> necesariamente vigentes. La aplicación actual usa Slint, `olooper-core` y un
+> auxiliar Wry para Tablist; React y Tauri se retiraron. Tablist aún requiere un
+> webview para App Check. Consulta [la documentación actual](../docs/README.md)
+> y [sus limitaciones](../docs/prototipo-slint.md).
+
 **Estado:** migración en curso sobre `0.8.1-R`; el núcleo, la biblioteca, el motor y los trabajadores principales ya se han separado, pero los criterios de salida y la interfaz nativa siguen pendientes. Ver `docs/referencia-migracion-rust.md` para resultados y límites. **Objetivo:** que la versión de escritorio para macOS y Windows pueda funcionar sin React, Tauri ni webview, conservando el comportamiento y las bibliotecas de los usuarios.
 
 El prototipo ofrece preferencias de pantalla independientes del catálogo: portada ampliada tras 60 segundos por defecto, con duración configurable o desactivación, y altura de la onda configurable u oculta. Deben persistir al reiniciar, validar sus límites y conservar el acceso a título, BPM y Pitch cuando se oculta la onda.
