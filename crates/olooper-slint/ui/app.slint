@@ -1,0 +1,1285 @@
+import { CheckBox, ComboBox, Slider, ScrollView, ListView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+
+export struct TrackRow {
+    key: string,
+    title: string,
+    storage-label: string,
+    format-label: string,
+    duration: string,
+    bpm: string,
+    looper: string,
+    available: bool,
+    favorite: bool,
+    can-convert: bool,
+}
+
+export struct CueMarker {
+    slot: int,
+    position-ms: float,
+}
+
+export struct LooperRow {
+    key: string,
+    title: string,
+    count: int,
+    downloaded: bool,
+    cover: image,
+}
+
+export struct TablistRow {
+    title: string,
+    url: string,
+    path: string,
+    tags: string,
+    loops: string,
+    date: string,
+    downloaded: bool,
+}
+
+export struct MidiRow {
+    name: string,
+    binding: string,
+}
+
+global Theme {
+    out property <color> app: #0b1018;
+    out property <color> surface: #121a26;
+    out property <color> hover: #202d40;
+    out property <color> raised: #192333;
+    out property <color> border: #304057;
+    out property <color> text: #e8e8e8;
+    out property <color> muted: #a4b2c7;
+    out property <color> accent: #4aa3ff;
+}
+
+export global MainFocus {
+    callback restore();
+}
+
+component Action inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> left-aligned: false;
+    in property <bool> enabled: true;
+    in property <bool> active: false;
+    callback clicked();
+    callback right-clicked();
+    min-width: root.icon.width == 0 ? max(28px, label.preferred-width + 16px) : 32px;
+    height: 28px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: focus.has-focus || root.active ? Theme.accent : Theme.border;
+    background: touch.pressed ? Theme.border : touch.has-hover && root.enabled ? Theme.hover : root.active ? #193955 : Theme.raised;
+    opacity: root.enabled ? 1 : 0.38;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: focus;
+    label := Text {
+        width: parent.width - 16px; x: 8px; height: parent.height;
+        visible: root.icon.width == 0;
+        text: root.text;
+        color: root.active ? Theme.accent : Theme.text;
+        font-size: 11px;
+        horizontal-alignment: root.left-aligned ? left : center;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    if root.icon.width > 0: Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        source: root.icon;
+        colorize: root.active ? Theme.accent : Theme.text;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { MainFocus.restore(); root.clicked(); }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down { root.right-clicked(); }
+        }
+    }
+    focus := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+}
+
+component Cell inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component LineEdit inherits Rectangle {
+    in property <string> placeholder-text;
+    in property <bool> enabled <=> input.enabled;
+    in property <InputType> input-type <=> input.input-type;
+    in-out property <string> text <=> input.text;
+    callback accepted <=> input.accepted;
+    callback edited(string);
+    min-width: 46px;
+    min-height: 28px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    background: root.enabled ? Theme.raised : Theme.surface;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    forward-focus: input;
+    accessible-role: text-input;
+    accessible-enabled: root.enabled;
+    accessible-value: root.text;
+    accessible-placeholder-text: root.placeholder-text;
+    accessible-action-set-value(value) => {
+        if root.enabled { root.text = value; root.edited(value); }
+    }
+
+    input := TextInput {
+        x: 8px; width: parent.width - 16px; height: parent.height;
+        color: Theme.text;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.app;
+        font-size: 12px;
+        single-line: true;
+        vertical-alignment: center;
+        edited => { root.edited(self.text); }
+    }
+    Cell {
+        x: input.x; width: input.width; height: parent.height;
+        text: root.placeholder-text;
+        visible: root.text == "" && !input.has-focus;
+        accessible-role: none;
+    }
+}
+
+component TransportPrimary inherits HorizontalBox {
+    in property <bool> loaded;
+    in property <bool> playing;
+    in property <bool> library-open;
+    in property <string> clock;
+    callback play-track();
+    callback pause-track();
+    callback stop-track();
+    callback navigate-track(int);
+    callback random-now();
+    alignment: start; padding: 0px; spacing: 4px;
+    Action {
+        text: root.playing ? "Pausar" : "Reproducir";
+        active: root.playing;
+        icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+        enabled: root.loaded;
+        clicked => { if root.playing { root.pause-track(); } else { root.play-track(); } }
+    }
+    Action { text: "Parar"; icon: @image-url("icons/stop.svg"); enabled: root.loaded; clicked => { root.stop-track(); } }
+    Action { text: "Pista anterior"; icon: @image-url("icons/previous.svg"); enabled: root.library-open; clicked => { root.navigate-track(-1); } }
+    Action { text: "Pista siguiente"; icon: @image-url("icons/next.svg"); enabled: root.library-open; clicked => { root.navigate-track(1); } }
+    Action { text: "Siguiente pista aleatoria"; icon: @image-url("icons/shuffle.svg"); enabled: root.loaded; clicked => { root.random-now(); } }
+    Rectangle { width: 1px; background: Theme.border; }
+    Cell { text: root.clock; font-family: "monospace"; font-size: 11px; }
+}
+
+component TransportCues inherits HorizontalBox {
+    in property <bool> loaded;
+    in property <bool> editable;
+    in property <bool> ready;
+    in property <bool> cue-2-set;
+    in property <bool> cue-3-set;
+    in property <bool> cue-4-set;
+    in property <bool> loop-controls;
+    callback seek-start();
+    callback jump-cue(int);
+    callback clear-cue(int);
+    callback toggle-loop-controls();
+    alignment: start; padding: 0px; spacing: 4px;
+    Rectangle { width: 1px; background: Theme.border; }
+    Cell { text: "CUE"; font-size: 10px; }
+    Action { text: "1"; accessible-label: "CUE 1"; active: root.loaded; enabled: root.loaded; clicked => { root.seek-start(); } }
+    if root.editable: Action { text: "2"; accessible-label: "CUE 2"; active: root.cue-2-set; enabled: root.loaded && root.ready; clicked => { root.jump-cue(2); } right-clicked => { root.clear-cue(2); } }
+    if root.editable: Action { text: "3"; accessible-label: "CUE 3"; active: root.cue-3-set; enabled: root.loaded && root.ready; clicked => { root.jump-cue(3); } right-clicked => { root.clear-cue(3); } }
+    if root.editable: Action { text: "4"; accessible-label: "CUE 4"; active: root.cue-4-set; enabled: root.loaded && root.ready; clicked => { root.jump-cue(4); } right-clicked => { root.clear-cue(4); } }
+}
+
+component TransportRandom inherits HorizontalBox {
+    in property <bool> loaded;
+    in property <bool> enabled-random;
+    in property <string> remaining;
+    in-out property <string> custom-minutes;
+    in-out property <int> mode: 0;
+    callback configure-random(int);
+    callback configure-custom-random(string);
+    alignment: start; padding: 0px; spacing: 4px;
+    Rectangle { width: 1px; background: Theme.border; }
+    Action {
+        text: root.enabled-random ? "Desactivar Random temporizado" : "Activar Random temporizado";
+        icon: @image-url("icons/random-timer.svg");
+        active: root.enabled-random; enabled: root.loaded;
+        clicked => {
+            if root.enabled-random { root.configure-random(0); }
+            else if root.mode == 2 { root.configure-custom-random(root.custom-minutes); }
+            else { root.configure-random(root.mode == 1 ? 5 : 2); }
+        }
+    }
+    if root.enabled-random: Cell { text: root.remaining; font-size: 10px; }
+    ComboBox {
+        width: 84px; height: 28px; vertical-stretch: 0;
+        model: ["2 min", "5 min", "A medida"];
+        current-index <=> root.mode;
+        accessible-label: "Intervalo de Random";
+        enabled: root.loaded;
+        selected => {
+            if root.enabled-random {
+                if self.current-index == 2 { root.configure-custom-random(root.custom-minutes); }
+                else { root.configure-random(self.current-index == 1 ? 5 : 2); }
+            }
+        }
+    }
+    if root.mode == 2: LineEdit {
+        width: 42px; text <=> root.custom-minutes; input-type: number; enabled: root.loaded;
+        accessible-label: "Minutos de Random personalizado";
+        accepted => { root.configure-custom-random(root.custom-minutes); }
+    }
+    if root.mode == 2: Action { text: "Aplicar"; enabled: root.loaded; clicked => { root.configure-custom-random(root.custom-minutes); } }
+}
+
+component AppHeader inherits Rectangle {
+    in property <bool> importing;
+    in property <bool> library-open;
+    in property <bool> tablist-open;
+    in property <string> library-label;
+    in property <string> practice-time;
+    callback choose-library();
+    callback create-library();
+    callback import-files();
+    callback import-folder();
+    callback toggle-tablist();
+    callback reset-practice();
+    height: 54px;
+    background: Theme.surface;
+    HorizontalBox {
+        x: 0px; y: practice.y; height: practice.height;
+        width: practice.x - 8px;
+        padding: 0px; padding-left: 14px; spacing: 8px; alignment: start;
+        Image { source: @image-url("icons/app.png"); width: 24px; height: 24px; }
+        Cell { text: "oLooper"; color: Theme.text; font-size: 14px; font-weight: 700; }
+        Cell { text: "v0.8.1 · Slint"; font-size: 10px; }
+        Action { text: "Biblioteca…"; enabled: !root.importing; clicked => { root.choose-library(); } }
+        Action { text: "Crear…"; enabled: !root.importing; clicked => { root.create-library(); } }
+        Action { text: root.importing ? "Importando…" : "Importar archivos"; enabled: root.library-open && !root.importing; clicked => { root.import-files(); } }
+        Action { text: "Carpeta…"; enabled: root.library-open && !root.importing; clicked => { root.import-folder(); } }
+        Action { text: "Tablist"; active: root.tablist-open; clicked => { root.toggle-tablist(); } }
+        Cell { text: root.library-label; font-size: 10px; horizontal-stretch: 1; min-width: 0px; }
+    }
+    practice := Action {
+        width: 150px;
+        x: parent.width - self.width - 14px;
+        y: (parent.height - self.height) / 2;
+        text: "Práctica " + root.practice-time + " ↺";
+        clicked => { root.reset-practice(); }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Theme.border; }
+}
+
+component TrackColumns inherits Rectangle {
+    in property <TrackRow> track;
+    in property <bool> heading;
+    in property <bool> selected;
+    in property <bool> enabled;
+    callback favorite-clicked();
+    callback play-clicked();
+    Rectangle {
+        x: 12px; width: 20px; height: parent.height;
+        if !root.heading: Rectangle {
+            width: parent.width; height: 20px;
+            y: Math.round((parent.height - self.height) / 2px) * 1px;
+            border-radius: 4px; background: #192e43;
+            Image {
+                x: 3px; y: 4px; width: 12px; height: 12px;
+                source: @image-url("icons/play.svg");
+                colorize: root.track.available ? Theme.accent : Theme.muted;
+            }
+            TouchArea {
+                enabled: root.track.available;
+                mouse-cursor: pointer;
+                clicked => { root.play-clicked(); }
+            }
+        }
+    }
+    title-cell := Cell { x: 42px; height: parent.height; text: root.track.title; color: root.selected ? Theme.accent : root.heading || !root.track.available ? Theme.muted : Theme.text; width: max(0px, (root.width - 437px) * 2 / 3); }
+    audio-cell := Cell { x: title-cell.x + title-cell.width + 10px; height: parent.height; text: root.heading ? "AUDIO" : root.track.storage-label; width: 75px; font-size: 9px; }
+    format-cell := Cell { x: audio-cell.x + audio-cell.width + 10px; height: parent.height; text: root.heading ? "FORMATO" : root.track.format-label; width: 68px; color: root.heading ? Theme.muted : Theme.accent; font-size: 9px; }
+    looper-cell := Cell { x: format-cell.x + format-cell.width + 10px; height: parent.height; text: root.track.looper; width: max(0px, (root.width - 437px) / 3); }
+    bpm-cell := Cell { x: looper-cell.x + looper-cell.width + 10px; height: parent.height; text: root.track.bpm; color: !root.heading && root.track.bpm != "—" ? #31cfa3 : Theme.muted; width: 60px; horizontal-alignment: right; }
+    duration-cell := Cell { x: bpm-cell.x + bpm-cell.width + 10px; height: parent.height; text: root.track.duration; width: 70px; horizontal-alignment: right; }
+    Rectangle {
+        x: duration-cell.x + duration-cell.width + 10px; width: 50px; height: parent.height;
+        if root.heading: Cell { text: "FAV."; horizontal-alignment: center; width: parent.width; height: parent.height; }
+        if !root.heading: Action {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            text: root.track.favorite ? "Quitar de favoritas" : "Añadir a favoritas";
+            active: root.track.favorite;
+            icon: root.track.favorite ? @image-url("icons/heart.svg") : @image-url("icons/heart-outline.svg");
+            enabled: root.enabled;
+            clicked => { root.favorite-clicked(); }
+        }
+    }
+}
+
+export component AudioWindow inherits Window {
+    title: "Audio Output";
+    preferred-width: 560px;
+    preferred-height: 460px;
+    background: Theme.app;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    in property <[string]> devices;
+    in property <[string]> pairs;
+    in property <[string]> rates;
+    in property <[string]> buffers;
+    in property <float> left-level;
+    in property <float> right-level;
+    in property <string> message;
+    in property <string> current-config;
+    in-out property <int> device-index <=> outputs.current-index;
+    in-out property <int> pair-index <=> channels.current-index;
+    in-out property <int> rate-index <=> rate.current-index;
+    in-out property <int> buffer-index <=> buffer.current-index;
+    callback refresh();
+    callback device-changed(int);
+    callback apply(int, string, string, string);
+    callback test(int, string, string, string);
+    VerticalBox {
+                                 width: parent.width; height: parent.height;
+        padding: 18px; spacing: 10px;
+        Text { text: "Audio Output"; color: Theme.text; font-size: 18px; }
+        Cell { text: "Dispositivo de salida"; }
+        outputs := ComboBox { model: root.devices; selected => { root.device-changed(self.current-index); } }
+        Cell { text: "Primer canal del par estéreo"; }
+        channels := ComboBox { model: root.pairs; }
+        Cell { text: "Frecuencia en Hz y búfer en frames"; }
+        HorizontalBox {
+            padding: 0px; spacing: 8px;
+            rate := ComboBox { model: root.rates; horizontal-stretch: 1; }
+            buffer := ComboBox { model: root.buffers; horizontal-stretch: 1; }
+        }
+        Cell { text: root.current-config; }
+        Cell { text: "Nivel digital de salida (no es medición física)"; }
+        HorizontalBox {
+            padding: 0px; spacing: 8px;
+            Cell { text: "L"; }
+            Rectangle {
+                height: 8px; background: Theme.raised; vertical-stretch: 0;
+                Rectangle { width: parent.width * min(100, max(0, root.left-level)) / 100; height: parent.height; background: #31cfa3; }
+            }
+            Cell { text: "R"; }
+            Rectangle {
+                height: 8px; background: Theme.raised; vertical-stretch: 0;
+                Rectangle { width: parent.width * min(100, max(0, root.right-level)) / 100; height: parent.height; background: #31cfa3; }
+            }
+        }
+        Cell { text: root.message; }
+        HorizontalBox {
+            padding: 0px; spacing: 8px;
+            Action { text: "Actualizar dispositivos"; clicked => { root.refresh(); } }
+            Action { text: "Test L/R"; enabled: channels.current-index >= 0; clicked => { root.test(outputs.current-index, channels.current-value, rate.current-value, buffer.current-value); } }
+            Action { text: "Aplicar"; enabled: channels.current-index >= 0; clicked => { root.apply(outputs.current-index, channels.current-value, rate.current-value, buffer.current-value); } }
+        }
+    }
+}
+
+export component MidiWindow inherits Window {
+    title: "Asignación MIDI";
+    preferred-width: 660px;
+    preferred-height: 620px;
+    min-width: 540px;
+    min-height: 480px;
+    background: Theme.app;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    in property <[string]> inputs;
+    in property <[string]> outputs;
+    in property <[MidiRow]> bindings;
+    in property <string> message: "Conecta una entrada MIDI.";
+    in property <string> connected-input;
+    in property <int> learning: -1;
+    callback refresh();
+    callback connect(int);
+    callback disconnect();
+    callback connect-output(int);
+    callback learn(int);
+    callback cancel-learn();
+    callback clear(int);
+    callback import-map();
+    callback export-map();
+    VerticalBox {
+        width: parent.width; height: parent.height;
+        padding: 14px; spacing: 6px;
+        Text { text: "Asignación MIDI"; color: Theme.text; font-size: 18px; font-weight: 700; }
+        Cell {
+            text: root.connected-input == "" ? "Entrada MIDI · Desconectada" : "Entrada MIDI · " + root.connected-input;
+            color: root.connected-input == "" ? Theme.text : Theme.accent;
+        }
+        HorizontalBox {
+            padding: 0px; spacing: 8px;
+            inputs := ComboBox { model: root.inputs; horizontal-stretch: 1; height: 28px; vertical-stretch: 0; }
+            Action { text: "Conectar"; enabled: inputs.current-index >= 0; clicked => { root.connect(inputs.current-index); } }
+            Action { text: "Desconectar"; enabled: root.connected-input != ""; clicked => { root.disconnect(); } }
+            Action { text: "Actualizar"; clicked => { root.refresh(); } }
+        }
+        Cell { text: "Salida MIDI para LEDs (opcional)"; }
+        HorizontalBox {
+            padding: 0px; spacing: 8px;
+            outputs := ComboBox { model: root.outputs; horizontal-stretch: 1; height: 28px; vertical-stretch: 0; }
+            Action { text: "Aplicar salida"; clicked => { root.connect-output(outputs.current-index); } }
+        }
+        HorizontalBox {
+            padding: 0px; spacing: 8px;
+            Cell { text: "Asignaciones"; color: Theme.text; font-weight: 700; horizontal-stretch: 1; }
+            Action { text: "Importar mapa…"; enabled: root.connected-input != ""; clicked => { root.import-map(); } }
+            Action { text: "Exportar mapa…"; clicked => { root.export-map(); } }
+        }
+                             ListView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            for binding[index] in root.bindings: Rectangle {
+                property <string> section: index == 0 ? "TRANSPORTE" : index == 6 ? "CUE" : index == 10 ? "VOLUMEN" : index == 12 ? "BORRAR CUE" : index == 15 ? "BIBLIOTECA" : "";
+                property <length> heading-height: self.section == "" ? 0px : 23px;
+                height: self.heading-height + 34px;
+                if self.section != "": Cell { x: 4px; y: 0; width: parent.width - 16px; height: 23px; text: parent.section; color: Theme.accent; font-weight: 700; }
+                Rectangle {
+                    y: parent.heading-height; height: 32px; width: parent.width - 10px;
+                    background: root.learning == index ? #193955 : Theme.surface;
+                    border-radius: 4px;
+                    HorizontalBox {
+                        width: parent.width; height: parent.height;
+                        padding: 2px; padding-left: 6px; spacing: 6px;
+                        Cell { text: binding.name; horizontal-stretch: 1; min-width: 0px; }
+                        Cell { text: binding.binding; width: 220px; }
+                        Action {
+                            text: root.learning == index ? "Cancelar" : "Aprender";
+                            width: 82px;
+                            active: root.learning == index;
+                            enabled: root.connected-input != "";
+                            clicked => { if root.learning == index { root.cancel-learn(); } else { root.learn(index); } }
+                        }
+                        Action { text: "Borrar"; width: 64px; enabled: root.connected-input != "" && binding.binding != "Sin asignar"; clicked => { root.clear(index); } }
+                    }
+                }
+            }
+        }
+        Text { text: root.message; color: root.learning >= 0 ? Theme.accent : Theme.text; wrap: word-wrap; }
+        Cell { text: "Hasta dos controles por acción. Borrar elimina ambos; se recuerdan por entrada."; }
+    }
+}
+
+component ShortcutRow inherits HorizontalBox {
+    in property <string> keys;
+    in property <string> description;
+    height: 28px; padding: 0px; spacing: 12px;
+    Rectangle {
+        width: 125px; background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 4px;
+        Text { text: root.keys; color: Theme.text; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    Cell { text: root.description; color: Theme.text; }
+}
+
+export component PreferencesWindow inherits Window {
+    title: "Preferencias";
+    preferred-width: 560px;
+    preferred-height: 420px;
+    min-width: 540px;
+    min-height: 400px;
+    background: Theme.app;
+    in-out property <string> idle-seconds: "60";
+    in-out property <int> waveform-size: 1;
+    in-out property <bool> waveform-hidden: false;
+    in-out property <bool> show-playlists: true;
+    in property <string> message;
+    callback apply(string, int, bool, bool);
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    VerticalBox {
+        width: parent.width; height: parent.height;
+        padding: 18px; spacing: 9px;
+        Text { text: "Preferencias"; color: Theme.text; font-size: 19px; font-weight: 700; }
+        Cell { text: "PORTADA AMPLIADA"; color: Theme.accent; font-weight: 700; font-size: 10px; }
+        HorizontalBox {
+            padding: 0px; spacing: 8px;
+            Cell { text: "Inactividad (segundos)"; }
+            LineEdit { width: 90px; text <=> root.idle-seconds; input-type: number; accessible-label: "Tiempo de inactividad en segundos"; }
+        }
+        Cell { text: "0 desactiva la portada ampliada; por defecto, 60 segundos."; font-size: 10px; }
+        Cell { text: "FORMA DE ONDA"; color: Theme.accent; font-weight: 700; font-size: 10px; }
+        HorizontalBox {
+            padding: 0px; spacing: 8px;
+            Cell { text: "Tamaño"; }
+            ComboBox { width: 160px; model: ["Estrecha", "Normal", "Amplia"]; current-index <=> root.waveform-size; enabled: !root.waveform-hidden; }
+        }
+        CheckBox { text: "Ocultar la forma de onda"; checked <=> root.waveform-hidden; }
+        CheckBox { text: "Mostrar playlists"; checked <=> root.show-playlists; }
+        HorizontalBox {
+            padding: 0px; spacing: 8px;
+            Cell { text: root.message; }
+            Action { text: "Guardar"; clicked => { root.apply(root.idle-seconds, root.waveform-size, root.waveform-hidden, root.show-playlists); } }
+        }
+    }
+}
+
+export component BpmWindow inherits Window {
+    title: "Ajustar BPM";
+    preferred-width: 480px; preferred-height: 310px;
+    min-width: 460px; min-height: 290px;
+    background: Theme.app;
+    in property <string> track-title;
+    in-out property <string> bpm;
+    in property <string> message;
+    in property <bool> analyzing;
+    callback analyze();
+    callback scale(float);
+    callback tap();
+    callback save(string);
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    VerticalBox {
+        width: parent.width; height: parent.height;
+        padding: 18px; spacing: 10px;
+        Text { text: "Ajustar BPM"; color: Theme.text; font-size: 19px; font-weight: 700; }
+        Cell { text: root.track-title; color: Theme.text; }
+        Cell { text: "El análisis considera el audio como un loop cerrado en 4/4."; font-size: 10px; }
+        HorizontalBox {
+            padding: 0px; spacing: 8px;
+            Cell { text: "BPM"; }
+            LineEdit { text <=> root.bpm; width: 90px; enabled: !root.analyzing; accessible-label: "Escribir BPM"; }
+            Action { text: "÷2"; clicked => { root.scale(0.5); } }
+            Action { text: "×2"; clicked => { root.scale(2); } }
+            Action { text: root.analyzing ? "Analizando…" : "Analizar loop"; enabled: !root.analyzing; clicked => { root.analyze(); } }
+        }
+        HorizontalBox {
+            padding: 0px; spacing: 8px;
+            Action { text: "Tap tempo"; enabled: !root.analyzing; clicked => { root.tap(); } }
+            Cell { text: "Pulsa varias veces al ritmo o escribe el BPM arriba."; horizontal-stretch: 1; font-size: 10px; }
+        }
+        Cell { text: root.message; }
+        HorizontalBox {
+            padding: 0px;
+            Rectangle { horizontal-stretch: 1; }
+            Action { text: "Guardar"; enabled: !root.analyzing; clicked => { root.save(root.bpm); } }
+        }
+    }
+}
+
+export component ShortcutsWindow inherits Window {
+    title: "Atajos de teclado";
+    preferred-width: 520px;
+    preferred-height: 440px;
+    min-width: 460px;
+    min-height: 420px;
+    background: Theme.app;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    VerticalBox {
+        width: parent.width; height: parent.height;
+        padding: 18px; spacing: 5px;
+        Text { text: "Atajos de teclado"; color: Theme.text; font-size: 19px; font-weight: 700; }
+        Cell { text: "REPRODUCCIÓN"; color: Theme.accent; font-size: 10px; font-weight: 700; }
+        ShortcutRow { keys: "Espacio"; description: "Reproducir / pausar"; }
+        ShortcutRow { keys: "S  ·  R  ·  L"; description: "Parar  ·  aleatorio  ·  activar bucle"; }
+        ShortcutRow { keys: "Mayús + ← / →"; description: "Retroceder / avanzar 5 segundos"; }
+        Cell { text: "BIBLIOTECA"; color: Theme.accent; font-size: 10px; font-weight: 700; }
+        ShortcutRow { keys: "↑ / ↓"; description: "Navegar por colecciones o pistas"; }
+        ShortcutRow { keys: "← / →"; description: "Volver / entrar o reproducir"; }
+        Cell { text: "CUE"; color: Theme.accent; font-size: 10px; font-weight: 700; }
+        ShortcutRow { keys: "1 – 4"; description: "Ir al CUE"; }
+        ShortcutRow { keys: "Mayús + 2 – 4"; description: "Borrar CUE de audio extraído"; }
+        Cell { text: "Los campos de texto conservan sus propios atajos."; font-size: 10px; }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "oLooper";
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 880px;
+    min-height: 560px;
+    background: Theme.app;
+    in property <[TrackRow]> tracks;
+    in property <[string]> playlists;
+    in property <[LooperRow]> loopers;
+    in property <image> wave-image;
+    in property <image> cover-image;
+    in property <[CueMarker]> cue-markers;
+    in property <float> track-duration-ms;
+    in property <string> active-key;
+    in property <int> reveal-index: -1;
+    in-out property <int> collection-index: -1;
+    in-out property <string> collection-key;
+    in-out property <string> collection-label: "Todas las pistas";
+    in property <string> library-label: "Selecciona una biblioteca";
+    in property <string> current-track: "Selecciona una pista";
+    private property <string> wave-menu-key;
+    private property <float> wave-menu-position;
+    in property <string> message: "Abre una biblioteca para comenzar.";
+    in property <string> clock: "0:00 / 0:00";
+    in property <bool> loaded: false;
+    in property <bool> cue-editable: false;
+    in property <bool> cue-ready: false;
+    in property <bool> cue-2-set: false;
+    in property <bool> cue-3-set: false;
+    in property <bool> cue-4-set: false;
+    in property <bool> playing: false;
+    in property <bool> library-open: false;
+    in property <bool> importing: false;
+    in property <bool> import-cancelable: false;
+    in-out property <bool> idle-cover-visible: false;
+    in-out property <bool> audio-open: false;
+    in-out property <bool> midi-open: false;
+    in property <[string]> output-devices;
+    in property <[string]> midi-inputs;
+    in property <string> midi-message: "Conecta una entrada MIDI.";
+    in property <bool> loop-enabled: true;
+    in property <bool> pitch-lock: false;
+    in property <bool> random-enabled: false;
+    in-out property <int> random-mode: 0;
+    in property <string> random-remaining;
+    in property <string> practice-time: "00:00";
+    in property <float> loop-start: 0;
+    in property <float> loop-end: 1000;
+    in property <int> track-count: 0;
+    in property <int> keyboard-track: -1;
+    in property <float> position: 0;
+    in property <float> speed: 100;
+    in property <float> track-bpm: 0;
+    in property <int> cover-idle-seconds: 60;
+    in property <int> waveform-height: 126;
+    in property <bool> show-playlists: true;
+    out property <float> effective-bpm: root.track-bpm * root.speed / 100;
+    in property <float> volume: 80;
+    private property <bool> loop-controls: false;
+    private property <string> custom-minutes: "10";
+    callback choose-library();
+    callback create-library();
+    callback reset-practice();
+    callback import-files();
+    callback import-folder();
+    callback refresh-outputs();
+    callback apply-output(int, string, string, string);
+    callback test-output(int, string, string, string);
+    callback show-audio();
+    callback show-midi();
+    callback show-shortcuts();
+    callback show-preferences();
+    callback adjust-track-bpm(string);
+    callback refresh-midi();
+    callback connect-midi(int);
+    callback disconnect-midi();
+    callback learn-midi(int);
+    callback select-track(string);
+    callback search-tracks(string);
+    callback show-playlist(int);
+    callback show-favorites();
+    callback toggle-favorite(string);
+    callback move-playlist-track(string, int);
+    callback cancel-import();
+    callback show-looper(string);
+    callback delete-looper(string);
+    callback delete-track(string);
+    callback delete-playlist(int);
+    callback create-playlist(string);
+    callback add-to-playlist(int);
+    callback navigate-track(int);
+    callback navigate-library(int);
+    callback play-track();
+    callback pause-track();
+    callback stop-track();
+    callback seek-track(float);
+    callback seek-relative(int);
+    callback search-tablist(string, int);
+    callback import-tablist(string);
+    callback import-random-tablist();
+    callback export-track(string);
+    callback convert-track(string);
+    callback set-cue(string, int, float);
+    callback jump-cue(int);
+    callback clear-cue(int);
+    in property <[TablistRow]> tablist-rows;
+    in property <bool> tablist-searching;
+    in property <string> tablist-message;
+    in property <string> tablist-query;
+    property <string> tablist-search-text;
+    in property <int> tablist-offset;
+    in property <int> tablist-total;
+    in-out property <bool> tablist-open;
+    callback volume-change(float);
+    callback adjust-speed(float);
+    callback toggle-loop();
+    callback toggle-pitch-lock();
+    callback mark-loop-start();
+    callback mark-loop-end();
+    callback random-now();
+    callback configure-random(int);
+    callback configure-custom-random(string);
+
+    public function focus-shortcuts() { shortcuts.focus(); }
+    forward-focus: shortcuts;
+    init => { Palette.color-scheme = ColorScheme.dark; shortcuts.focus(); }
+    MenuBar {
+        Menu {
+            title: "Preferencias";
+            MenuItem { title: "Pantalla…"; activated => { root.show-preferences(); } }
+        }
+        Menu {
+            title: "Archivo";
+            MenuItem { title: "Abrir biblioteca…"; activated => { root.choose-library(); } }
+            MenuItem { title: "Importar archivos…"; enabled: root.library-open && !root.importing; activated => { root.import-files(); } }
+            MenuItem { title: "Importar carpeta…"; enabled: root.library-open && !root.importing; activated => { root.import-folder(); } }
+            MenuItem { title: "Cancelar importación"; enabled: root.import-cancelable; activated => { root.cancel-import(); } }
+        }
+        Menu {
+            title: "Audio";
+            MenuItem { title: "Dispositivo y canales…"; activated => { root.show-audio(); } }
+        }
+        Menu {
+            title: "MIDI";
+            MenuItem { title: "Entrada y asignaciones…"; activated => { root.show-midi(); } }
+        }
+        Menu {
+            title: "Reproducción";
+            MenuItem { title: "Reproducir"; enabled: root.loaded; activated => { root.play-track(); } }
+            MenuItem { title: "Pausar"; enabled: root.playing; activated => { root.pause-track(); } }
+            MenuItem { title: "Parar"; enabled: root.loaded; activated => { root.stop-track(); } }
+            MenuItem { title: root.pitch-lock ? "Desactivar bloqueo de tono" : "Activar bloqueo de tono"; enabled: root.loaded; activated => { root.toggle-pitch-lock(); } }
+        }
+        Menu {
+            title: "Atajos";
+            MenuItem { title: "Mostrar atajos…"; activated => { root.show-shortcuts(); } }
+        }
+    }
+    shortcuts := FocusScope {
+        width: parent.width; height: parent.height;
+        key-pressed(event) => {
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
+            if event.text == Key.Space && root.loaded {
+                if event.repeat { return accept; }
+                if root.playing { root.pause-track(); } else { root.play-track(); }
+                return accept;
+            }
+            if event.text == Key.Escape && root.tablist-open {
+                root.tablist-open = false;
+                shortcuts.focus();
+                return accept;
+            }
+            if root.tablist-open { return reject; }
+            if root.loaded {
+                if event.modifiers.shift {
+                    if event.text == "2" || event.text == "@" { root.clear-cue(2); return accept; }
+                    if event.text == "3" || event.text == "#" { root.clear-cue(3); return accept; }
+                    if event.text == "4" || event.text == "$" { root.clear-cue(4); return accept; }
+                }
+                if event.text == "s" || event.text == "S" { root.stop-track(); return accept; }
+                if event.text == "l" || event.text == "L" { if !event.repeat { root.toggle-loop(); } return accept; }
+                if event.text == "1" { root.seek-track(0); return accept; }
+                if event.text == "2" { root.jump-cue(2); return accept; }
+                if event.text == "3" { root.jump-cue(3); return accept; }
+                if event.text == "4" { root.jump-cue(4); return accept; }
+                if event.modifiers.shift && event.text == Key.LeftArrow { root.seek-relative(-5000); return accept; }
+                if event.modifiers.shift && event.text == Key.RightArrow { root.seek-relative(5000); return accept; }
+            }
+            if root.library-open {
+                if event.text == Key.UpArrow { root.navigate-library(-1); return accept; }
+                if event.text == Key.DownArrow { root.navigate-library(1); return accept; }
+                if event.text == Key.LeftArrow { root.navigate-library(-2); return accept; }
+                if event.text == Key.RightArrow { root.navigate-library(2); return accept; }
+                if event.text == "r" || event.text == "R" { if !event.repeat { root.random-now(); } return accept; }
+            }
+            return reject;
+        }
+    VerticalBox {
+        width: parent.width; height: parent.height;
+        padding: 0px;
+        spacing: 0px;
+        AppHeader {
+            importing: root.importing;
+            library-open: root.library-open;
+            tablist-open: root.tablist-open;
+            library-label: root.library-label;
+            practice-time: root.practice-time;
+            choose-library => { root.choose-library(); }
+            create-library => { root.create-library(); }
+            import-files => { root.import-files(); }
+            import-folder => { root.import-folder(); }
+            reset-practice => { root.reset-practice(); }
+            toggle-tablist => {
+                root.tablist-open = !root.tablist-open;
+                if root.tablist-open && root.tablist-total == 0 && !root.tablist-searching {
+                    root.search-tablist("", 0);
+                }
+            }
+        }
+        VerticalBox {
+            padding: 12px;
+            spacing: 8px;
+            Rectangle {
+                height: max(48px, root.waveform-height * 1px);
+                background: Theme.surface;
+                border-color: Theme.border;
+                border-width: 1px;
+                border-radius: 8px;
+                HorizontalBox {
+                    padding: 7px;
+                    spacing: 7px;
+                    Rectangle {
+                        width: 110px; background: Theme.raised; border-radius: 4px; clip: true;
+                        Image {
+                            width: parent.width; height: parent.height;
+                            image-fit: cover;
+                            source: root.cover-image.width > 0 ? root.cover-image : @image-url("icons/app.png");
+                            opacity: root.cover-image.width > 0 ? 1 : 0.45;
+                        }
+                        Rectangle {
+                            y: parent.height - self.height; width: parent.width; height: 22px; background: #0b1018d9;
+                            Cell { x: 6px; width: parent.width - 12px; height: parent.height; text: root.current-track; }
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        clip: true;
+                        background: Theme.app;
+                        border-radius: 4px;
+                        if root.waveform-height > 0 && root.loaded && root.loop-enabled: Rectangle {
+                            x: root.loop-start * parent.width / 1000;
+                            width: max(0px, (root.loop-end - root.loop-start) * parent.width / 1000);
+                            height: parent.height;
+                            background: #4aa3ff19;
+                            border-color: #4aa3ff60;
+                            border-width: 1px;
+                        }
+                        Rectangle { visible: root.waveform-height > 0; y: parent.height / 2; width: parent.width; height: 1px; background: Theme.border; }
+                        if root.waveform-height > 0 && root.wave-image.width > 0: Image {
+                            width: parent.width;
+                            height: parent.height;
+                            image-fit: fill;
+                            source: root.wave-image;
+                        }
+                        if root.waveform-height > 0 && root.loaded: Rectangle {
+                            x: root.position * (parent.width - 1px) / 1000;
+                            width: 1px;
+                            height: parent.height;
+                            background: #ffffff;
+                        }
+                        for cue in root.cue-markers: Rectangle {
+                            visible: root.waveform-height > 0;
+                            x: max(0, min(1, cue.position-ms / max(1, root.track-duration-ms))) * (parent.width - 1px);
+                            width: 1px; height: parent.height;
+                            property <color> marker-color: cue.slot == 1 ? #4aa3ff : cue.slot == 2 ? #4ade80 : cue.slot == 3 ? #fbbf24 : #e879f9;
+                            background: self.marker-color;
+                            Rectangle {
+                                x: min(0px, wave-touch.width - parent.x - self.width);
+                                y: parent.height - self.height - (cue.slot - 1) * 17px;
+                                width: 24px; height: 16px;
+                                background: parent.marker-color;
+                                border-radius: 3px;
+                                Text { text: "C" + cue.slot; color: Theme.app; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        if root.waveform-height > 0 && root.wave-image.width == 0: Text {
+                            width: parent.width; height: parent.height;
+                            text: root.loaded ? "Preparando forma de onda…" : "Sin pista cargada"; color: Theme.muted; font-size: 12px;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                        wave-touch := TouchArea {
+                            enabled: root.loaded && root.waveform-height > 0;
+                            mouse-cursor: crosshair;
+                            clicked => { root.seek-track(1000 * self.mouse-x / self.width); }
+                            pointer-event(event) => {
+                                if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                                    root.wave-menu-key = root.active-key;
+                                    root.wave-menu-position = max(0, min(1000, 1000 * self.mouse-x / self.width));
+                                    wave-menu.show();
+                                }
+                            }
+                        }
+                        wave-menu := PopupWindow {
+                            x: wave-touch.mouse-x; y: wave-touch.mouse-y;
+                            width: 200px; height: 170px;
+                            Rectangle {
+                                background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 5px;
+                                VerticalBox {
+                                    padding: 4px; spacing: 2px;
+                                    Action { text: "Ir a esta posición"; left-aligned: true; enabled: root.active-key == root.wave-menu-key; clicked => { root.seek-track(root.wave-menu-position); wave-menu.close(); } }
+                                    Action { text: "Guardar CUE 2 aquí"; left-aligned: true; enabled: root.cue-editable && root.cue-ready; clicked => { root.set-cue(root.wave-menu-key, 2, root.wave-menu-position); wave-menu.close(); } }
+                                    Action { text: "Guardar CUE 3 aquí"; left-aligned: true; enabled: root.cue-editable && root.cue-ready; clicked => { root.set-cue(root.wave-menu-key, 3, root.wave-menu-position); wave-menu.close(); } }
+                                    Action { text: "Guardar CUE 4 aquí"; left-aligned: true; enabled: root.cue-editable && root.cue-ready; clicked => { root.set-cue(root.wave-menu-key, 4, root.wave-menu-position); wave-menu.close(); } }
+                                    Action { text: "Exportar audio…"; left-aligned: true; clicked => { root.export-track(root.wave-menu-key); wave-menu.close(); } }
+                                }
+                            }
+                        }
+                        if root.loaded: Rectangle {
+                            x: 8px; y: 7px; height: 24px;
+                            width: min(max(0px, parent.width - 210px), wave-title.preferred-width + 16px);
+                            background: #0b1018df; border-radius: 4px;
+                            wave-title := Cell { x: 8px; width: parent.width - 16px; height: parent.height; text: root.current-track; color: Theme.text; }
+                        }
+                        if root.loaded: Rectangle {
+                            x: parent.width - self.width - 7px; y: 5px;
+                            width: 184px; height: 28px;
+                            background: #0b1018e8; border-radius: 4px;
+                            HorizontalBox {
+                                padding: 0px; spacing: 3px; alignment: center;
+                                Cell { text: root.track-bpm > 0 ? Math.round(root.effective-bpm * 10) / 10 + " BPM" : "— BPM"; font-size: 10px; color: #31cfa3; }
+                                Cell { text: "Pitch"; font-size: 10px; }
+                                Action { text: "−"; accessible-label: "Reducir velocidad un 5 por ciento"; enabled: root.speed > 50; clicked => { root.adjust-speed(-5); } }
+                                Cell { text: Math.round(root.speed) + "%"; width: 33px; horizontal-alignment: center; font-size: 10px; }
+                                Action { text: "+"; accessible-label: "Aumentar velocidad un 5 por ciento"; enabled: root.speed < 150; clicked => { root.adjust-speed(5); } }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 47px;
+                background: Theme.surface;
+                border-color: Theme.border;
+                border-width: 1px;
+                border-radius: 7px;
+                VerticalBox {
+                    padding: 7px; spacing: 4px;
+                    HorizontalBox {
+                    alignment: start; padding: 0px; spacing: 4px;
+                    TransportPrimary {
+                        loaded: root.loaded; playing: root.playing; library-open: root.library-open;
+                        clock: root.clock;
+                        play-track => { root.play-track(); }
+                        pause-track => { root.pause-track(); }
+                        stop-track => { root.stop-track(); }
+                        navigate-track(direction) => { root.navigate-track(direction); }
+                        random-now => { root.random-now(); }
+                    }
+                        TransportCues {
+                            loaded: root.loaded; editable: root.cue-editable; ready: root.cue-ready;
+                            cue-2-set: root.cue-2-set; cue-3-set: root.cue-3-set; cue-4-set: root.cue-4-set;
+                            loop-controls: root.loop-controls;
+                            seek-start => { root.seek-track(0); }
+                            jump-cue(slot) => { root.jump-cue(slot); }
+                            clear-cue(slot) => { root.clear-cue(slot); }
+                            toggle-loop-controls => { root.loop-controls = !root.loop-controls; }
+                        }
+                        random-controls := TransportRandom {
+                            loaded: root.loaded; enabled-random: root.random-enabled;
+                            mode <=> root.random-mode;
+                            remaining: root.random-remaining; custom-minutes <=> root.custom-minutes;
+                            configure-random(minutes) => { root.configure-random(minutes); }
+                            configure-custom-random(minutes) => { root.configure-custom-random(minutes); }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                background: Theme.surface;
+                border-radius: 9px;
+                border-color: Theme.border;
+                border-width: 1px;
+                clip: true;
+                VerticalBox {
+                    padding: 1px; spacing: 0px;
+                    HorizontalBox {
+                    padding: 0px; spacing: 0px;
+                    VerticalBox {
+                        width: 216px;
+                        padding: 7px; spacing: 5px;
+                        LineEdit { height: 28px; placeholder-text: "Buscar pistas…"; enabled: root.library-open && !root.importing; edited(value) => { root.search-tracks(value); } }
+                        Action {
+                            text: "▦   Todas las pistas"; left-aligned: true; active: root.collection-index == -1; enabled: root.library-open && !root.importing;
+                            clicked => { root.tablist-open = false; root.collection-index = -1; root.collection-key = ""; root.collection-label = "Todas las pistas"; root.show-playlist(-1); }
+                        }
+                        Action {
+                            text: "♥   Favoritas"; left-aligned: true; active: root.collection-index == -2; enabled: root.library-open && !root.importing;
+                            clicked => { root.tablist-open = false; root.collection-index = -2; root.collection-key = ""; root.collection-label = "Favoritas"; root.show-favorites(); }
+                        }
+                        if root.show-playlists: Cell { text: "PLAYLISTS"; font-size: 10px; font-weight: 700; }
+                        if root.show-playlists: HorizontalBox {
+                            padding: 0px; spacing: 4px;
+                            name := LineEdit { placeholder-text: "Nueva playlist"; min-width: 0px; enabled: root.library-open && !root.importing; accepted => { root.create-playlist(name.text); } }
+                            Action { text: "+"; accessible-label: "Crear playlist"; enabled: root.library-open && !root.importing; clicked => { root.create-playlist(name.text); } }
+                        }
+                        if root.show-playlists: ListView {
+                            height: min(root.playlists.length * 32px, 128px);
+                            horizontal-scrollbar-policy: always-off;
+                                for list[index] in root.playlists: HorizontalBox {
+                                    height: 32px;
+                                    padding: 0px; spacing: 4px;
+                                    Action {
+                                        text: "♫   " + list; left-aligned: true; min-width: 0px; horizontal-stretch: 1;
+                                        active: root.collection-index == index;
+                                        enabled: !root.importing;
+                                        clicked => { root.tablist-open = false; root.collection-index = index; root.collection-key = ""; root.collection-label = list; root.show-playlist(index); }
+                                        right-clicked => { playlist-menu.show(); }
+                                    }
+                                    playlist-menu := PopupWindow {
+                                        x: 10px; y: 30px; width: 200px; height: 110px;
+                                        Rectangle {
+                                            background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 5px;
+                                            VerticalBox {
+                                                padding: 4px; spacing: 2px;
+                                                Action { text: "Abrir playlist"; left-aligned: true; clicked => { root.tablist-open = false; root.collection-index = index; root.collection-label = list; root.show-playlist(index); playlist-menu.close(); } }
+                                                Action { text: "Añadir pista actual"; left-aligned: true; enabled: root.loaded && !root.importing; clicked => { root.add-to-playlist(index); playlist-menu.close(); } }
+                                                Action { text: "Eliminar playlist…"; left-aligned: true; enabled: !root.importing; clicked => { root.delete-playlist(index); playlist-menu.close(); } }
+                                            }
+                                        }
+                                    }
+                                    Action { text: "+"; accessible-label: "Añadir pista actual"; enabled: root.loaded && !root.importing; clicked => { root.add-to-playlist(index); } }
+                                }
+                        }
+                        Cell { text: "LOOPERS"; font-size: 10px; font-weight: 700; height: 22px; }
+                        ListView {
+                            vertical-stretch: 2;
+                            horizontal-scrollbar-policy: always-off;
+                                for looper in root.loopers: Rectangle {
+                                    height: 40px;
+                                    accessible-role: button;
+                                    accessible-label: looper.title;
+                                    accessible-action-default => {
+                                        if !root.importing {
+                                            root.tablist-open = false; root.collection-index = -3; root.collection-key = looper.key;
+                                            root.collection-label = looper.title; root.show-looper(looper.key);
+                                        }
+                                    }
+                                    border-radius: 5px;
+                                    border-width: 1px;
+                                    border-color: root.collection-index == -3 && root.collection-key == looper.key ? Theme.accent : Theme.border;
+                                    background: root.collection-index == -3 && root.collection-key == looper.key ? #193955 : looper-touch.has-hover ? Theme.hover : Theme.raised;
+                                    Rectangle {
+                                        x: 4px; y: 4px; width: 32px; height: 32px;
+                                        background: Theme.app; border-radius: 3px; clip: true;
+                                        if looper.cover.width > 0: Image {
+                                            width: parent.width; height: parent.height;
+                                            source: looper.cover; image-fit: cover;
+                                        }
+                                        if looper.cover.width == 0: Cell {
+                                            width: parent.width; height: parent.height;
+                                            text: "♫"; horizontal-alignment: center;
+                                        }
+                                    }
+                                    Cell {
+                                        x: 43px; width: parent.width - 50px; height: parent.height;
+                                        text: looper.title + "  ·  " + looper.count;
+                                        color: Theme.text;
+                                    }
+                                    looper-touch := TouchArea {
+                                        enabled: !root.importing; mouse-cursor: pointer;
+                                        pointer-event(event) => {
+                                            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down { looper-menu.show(); }
+                                        }
+                                        clicked => {
+                                            root.tablist-open = false; root.collection-index = -3; root.collection-key = looper.key;
+                                            root.collection-label = looper.title; root.show-looper(looper.key);
+                                        }
+                                    }
+                                    looper-menu := PopupWindow {
+                                         x: looper-touch.mouse-x; y: looper-touch.mouse-y; width: 190px; height: 80px;
+                                        Rectangle {
+                                            background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 5px;
+                                             Action { x: 4px; y: 5px; text: "Mostrar pistas"; left-aligned: true; clicked => { root.tablist-open = false; root.collection-index = -3; root.collection-key = looper.key; root.collection-label = looper.title; root.show-looper(looper.key); looper-menu.close(); } }
+                                             Action { x: 4px; y: 37px; text: "Eliminar looper…"; left-aligned: true; enabled: !root.importing && looper.key != "__olooper_custom_audio__"; clicked => { root.delete-looper(looper.key); looper-menu.close(); } }
+                                        }
+                                    }
+                                }
+                        }
+                    }
+                    Rectangle { width: 1px; background: Theme.border; }
+                    if !root.tablist-open: VerticalBox {
+                        horizontal-stretch: 1;
+                        padding: 0px; spacing: 0px;
+                        Rectangle {
+                            height: 28px; background: Theme.raised;
+                            TrackColumns {
+                                width: library-list.visible-width; height: parent.height;
+                                heading: true;
+                                track: { title: "PISTA", looper: "LOOPER", duration: "DURACIÓN", bpm: "BPM" };
+                            }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: Theme.app;
+                            library-list := ListView {
+                                horizontal-scrollbar-policy: always-off;
+                                property <int> reveal-index: root.reveal-index;
+                                changed reveal-index => {
+                                    if self.reveal-index >= 0 {
+                                        self.viewport-y = min(0px, max(self.height - self.viewport-height, -self.reveal-index * 33px));
+                                    }
+                                }
+                                    for track[index] in root.tracks: Rectangle {
+                                        height: 33px;
+                                        width: parent.width;
+                                        accessible-role: button;
+                                        accessible-label: track.title;
+                                        accessible-action-default => { if track.available { root.select-track(track.key); } }
+                                        background: track.key == root.active-key ? #183953 : index == root.keyboard-track ? #253e57 : row-hover.has-hover ? Theme.hover : Math.mod(index, 2) == 0 ? Theme.surface : Theme.app;
+                                          row-hover := TouchArea {
+                                              enabled: track.available;
+                                              clicked => { shortcuts.focus(); root.select-track(track.key); }
+                                              pointer-event(event) => {
+                                                  if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                                                      track-menu.show();
+                                                  }
+                                              }
+                                          }
+                                          track-menu := PopupWindow {
+                                              x: row-hover.mouse-x; y: row-hover.mouse-y;
+                                                width: 235px; height: 168px + (track.can-convert ? 30px : 0px) + (root.collection-index >= 0 ? 60px : 0px);
+                                              Rectangle {
+                                                  background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 5px;
+                                                  VerticalBox {
+                                                      padding: 4px; spacing: 2px;
+                                                      Action { text: "Reproducir"; left-aligned: true; clicked => { root.select-track(track.key); track-menu.close(); } }
+                                                      Action { text: track.favorite ? "Quitar de favoritas" : "Añadir a favoritas"; left-aligned: true; clicked => { root.toggle-favorite(track.key); track-menu.close(); } }
+                                                       Action { text: "Exportar audio…"; left-aligned: true; clicked => { root.export-track(track.key); track-menu.close(); } }
+                                                        Action { text: "Ajustar BPM…"; enabled: track.available && !root.importing; left-aligned: true; clicked => { root.adjust-track-bpm(track.key); track-menu.close(); } }
+                                                        Action { text: "Eliminar pista…"; enabled: !root.importing; left-aligned: true; clicked => { root.delete-track(track.key); track-menu.close(); } }
+                                                       if root.collection-index >= 0: Action { text: "Subir en la playlist"; left-aligned: true; clicked => { root.move-playlist-track(track.key, -1); track-menu.close(); } }
+                                                       if root.collection-index >= 0: Action { text: "Bajar en la playlist"; left-aligned: true; clicked => { root.move-playlist-track(track.key, 1); track-menu.close(); } }
+                                                       if track.can-convert: Action { text: "Convertir WAV a MP3 (320 kbps)…"; enabled: !root.importing; left-aligned: true; clicked => { root.convert-track(track.key); track-menu.close(); } }
+                                                  }
+                                              }
+                                          }
+                                         TrackColumns {
+                                             width: parent.width; height: parent.height;
+                                             track: track; selected: track.key == root.active-key;
+                                              enabled: !root.importing;
+                                              play-clicked => { shortcuts.focus(); root.select-track(track.key); }
+                                             favorite-clicked => { root.toggle-favorite(track.key); }
+                                         }
+                                    }
+                            }
+                            if root.track-count == 0: Text {
+                                text: root.library-open ? "No hay pistas en esta vista." : "Selecciona una biblioteca para mostrar tus pistas.";
+                                width: parent.width; height: parent.height; color: Theme.muted;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                        }
+                        Rectangle {
+                            height: 26px; background: Theme.raised;
+                            Cell { x: 8px; width: parent.width - 16px; height: parent.height; text: root.collection-label + " · " + root.track-count + " pistas   " + root.message; font-size: 11px; }
+                        }
+                    }
+                    if root.tablist-open: VerticalBox {
+                        horizontal-stretch: 1;
+                        padding: 0px; spacing: 0px;
+                        HorizontalBox {
+                            height: 46px; padding: 6px; spacing: 6px;
+                            Action { text: "Mi biblioteca"; clicked => { root.tablist-open = false; shortcuts.focus(); } }
+                            Action { text: "Tablist"; active: true; }
+                            tablist-search := LineEdit {
+                                horizontal-stretch: 1; min-width: 80px;
+                                text <=> root.tablist-search-text;
+                                placeholder-text: "Buscar loopers, artistas, etiquetas…";
+                                accepted => { if !root.tablist-searching { root.search-tablist(self.text, 0); } }
+                            }
+                            Action { text: "Buscar"; enabled: !root.tablist-searching; clicked => { root.search-tablist(tablist-search.text, 0); } }
+                            Action {
+                                text: "‹"; accessible-label: "Página anterior de Tablist";
+                                enabled: !root.tablist-searching && root.tablist-offset > 0;
+                                clicked => { root.search-tablist(root.tablist-query, root.tablist-offset - 24); }
+                            }
+                            Cell { text: (root.tablist-offset / 24 + 1) + " / " + max(1, Math.ceil(root.tablist-total / 24)); font-size: 10px; }
+                            Action {
+                                text: "›"; accessible-label: "Siguiente página de Tablist";
+                                enabled: !root.tablist-searching && root.tablist-offset + 24 < root.tablist-total;
+                                clicked => { root.search-tablist(root.tablist-query, root.tablist-offset + 24); }
+                            }
+                        }
+                        if !root.library-open: Cell {
+                            height: 26px; text: "Selecciona una biblioteca para descargar; puedes consultar el catálogo.";
+                            color: #e5ba70; font-size: 10px;
+                        }
+                        Rectangle {
+                            height: 28px; background: Theme.raised;
+                            HorizontalBox {
+                                padding-left: 12px; padding-right: 12px; spacing: 8px;
+                                Cell { text: "LOOPER"; horizontal-stretch: 2; min-width: 0px; font-size: 10px; }
+                                Cell { text: "ARTISTAS / ETIQUETAS"; horizontal-stretch: 2; min-width: 0px; font-size: 10px; }
+                                Cell { text: "LOOPS"; width: 52px; font-size: 10px; horizontal-alignment: right; }
+                                Cell { text: "FECHA"; width: 75px; font-size: 10px; horizontal-alignment: right; }
+                                Cell { text: "DESCARGA"; width: 96px; font-size: 10px; horizontal-alignment: center; }
+                            }
+                        }
+                        ListView {
+                            vertical-stretch: 1; horizontal-scrollbar-policy: always-off;
+                            for item[index] in root.tablist-rows: Rectangle {
+                                height: 52px;
+                                background: tablist-hover.has-hover ? Theme.hover : Math.mod(index, 2) == 0 ? Theme.surface : Theme.app;
+                                tablist-hover := TouchArea {
+                                    pointer-event(event) => {
+                                        if event.button == PointerEventButton.right && event.kind == PointerEventKind.down { tablist-menu.show(); }
+                                    }
+                                }
+                                tablist-menu := PopupWindow {
+                                    x: tablist-hover.mouse-x; y: tablist-hover.mouse-y; width: 190px; height: 48px;
+                                    Rectangle {
+                                        background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 5px;
+                                        Action {
+                                            x: 4px; y: 5px; text: "Descargar looper"; left-aligned: true;
+                                             enabled: root.library-open && !root.importing && !item.downloaded;
+                                            clicked => { root.import-tablist(item.url); tablist-menu.close(); }
+                                        }
+                                    }
+                                }
+                                HorizontalBox {
+                                    padding-left: 12px; padding-right: 12px; spacing: 8px;
+                                    VerticalBox {
+                                        horizontal-stretch: 2; min-width: 0px; padding: 0px; spacing: 0px;
+                                        Cell { text: item.title; color: Theme.text; min-width: 0px; }
+                                        Cell { text: item.path; font-size: 10px; min-width: 0px; }
+                                    }
+                                    Cell { text: item.tags; horizontal-stretch: 2; min-width: 0px; font-size: 10px; }
+                                    Cell { text: item.loops; width: 52px; horizontal-alignment: right; }
+                                    Cell { text: item.date; width: 75px; horizontal-alignment: right; font-size: 10px; }
+                                    Action { text: item.downloaded ? "Descargado" : "Descargar"; width: 96px; enabled: root.library-open && !root.importing && !item.downloaded; clicked => { root.import-tablist(item.url); } }
+                                }
+                            }
+                        }
+                        HorizontalBox {
+                            height: 36px; padding: 4px; spacing: 6px;
+                            Action {
+                                text: root.importing ? "Descargando…" : "Descargar Random Looper";
+                                enabled: root.library-open && !root.importing && !root.tablist-searching;
+                                clicked => { root.import-random-tablist(); }
+                            }
+                            tablist-url := LineEdit {
+                                horizontal-stretch: 1; placeholder-text: "https://tablist.net/looper/…";
+                                accessible-label: "Enlace del looper"; enabled: root.library-open && !root.importing;
+                                accepted => { if self.text != "" { root.import-tablist(self.text); } }
+                            }
+                            Action { text: "Importar enlace"; enabled: root.library-open && !root.importing && tablist-url.text != ""; clicked => { root.import-tablist(tablist-url.text); } }
+                        }
+                        Rectangle {
+                            height: 26px; background: Theme.raised;
+                            Cell { x: 8px; width: parent.width - 16px; height: parent.height; text: root.importing ? root.message : root.tablist-message; font-size: 10px; }
+                        }
+                    }
+                    }
+                }
+            }
+        }
+    }
+    Rectangle {
+        width: parent.width; height: parent.height;
+        opacity: root.idle-cover-visible ? 1 : 0;
+        animate opacity { duration: 300ms; easing: ease-in-out; }
+        background: #080b10;
+        Image {
+            width: parent.width * (root.idle-cover-visible ? 1 : 0.75);
+            height: parent.height * (root.idle-cover-visible ? 1 : 0.75);
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            source: root.cover-image; image-fit: contain;
+            animate width, height { duration: 300ms; easing: ease-in-out; }
+        }
+    }
+    }
+}

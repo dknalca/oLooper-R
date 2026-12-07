@@ -1,0 +1,4683 @@
+use olooper_core::{
+    catalog::{Playlist, Track},
+    import_jobs::{self, ImportJob, ImportKind, TablistPage, TablistProvider, TablistTrack},
+    library::Library,
+    player,
+};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
+};
+
+slint::include_modules!();
+#[cfg(target_os = "macos")]
+mod mac_preferences;
+mod midi;
+mod playhead;
+mod settings;
+mod tablist;
+
+const WAVEFORM_BUCKETS: usize = 4096;
+const WAVEFORM_HEIGHT: u32 = 96;
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const IDLE_INTERVAL: Duration = Duration::from_millis(100);
+const UI_IDLE_INTERVAL: Duration = Duration::from_millis(32);
+
+fn poll_interval(playing: bool, loading: bool) -> Duration {
+    if playing || loading {
+        FRAME_INTERVAL
+    } else {
+        IDLE_INTERVAL
+    }
+}
+
+fn ui_poll_interval(playing: bool, audio_settings_open: bool) -> Duration {
+    if playing || audio_settings_open {
+        FRAME_INTERVAL
+    } else {
+        UI_IDLE_INTERVAL
+    }
+}
+
+fn output_selection(
+    names: &[String],
+    index: i32,
+    channel: &str,
+    rate: &str,
+    buffer: &str,
+) -> Result<player::OutputSelection, String> {
+    let first = channel
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|n| *n > 0 && n % 2 == 1);
+    let optional = |text: &str| {
+        if text.trim().is_empty() || text.trim() == "0" || text.trim() == "Sistema" {
+            Some(None)
+        } else {
+            text.trim().parse::<u32>().ok().filter(|n| *n > 0).map(Some)
+        }
+    };
+    match (
+        first,
+        usize::try_from(index).ok().and_then(|i| names.get(i)),
+        optional(rate),
+        optional(buffer),
+    ) {
+        (Some(first), Some(name), Some(sample_rate), Some(buffer_frames)) => {
+            Ok(player::OutputSelection {
+                device_name: if name.is_empty() {
+                    None
+                } else {
+                    Some(name.clone())
+                },
+                first_channel: first - 1,
+                sample_rate,
+                buffer_frames,
+            })
+        }
+        _ => Err("Elige una salida, un canal impar y valores de audio válidos.".into()),
+    }
+}
+
+fn output_preferences(selection: &player::OutputSelection) -> serde_json::Value {
+    serde_json::json!({
+        "device": selection.device_name,
+        "first_channel": selection.first_channel,
+        "sample_rate": selection.sample_rate,
+        "buffer_frames": selection.buffer_frames,
+    })
+}
+
+fn parse_output_preferences(value: &serde_json::Value) -> Option<player::OutputSelection> {
+    let device_name = match &value["device"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(name) if !name.is_empty() && name.len() <= 4096 => {
+            Some(name.clone())
+        }
+        _ => return None,
+    };
+    let first_channel = u16::try_from(value["first_channel"].as_u64()?).ok()?;
+    if first_channel % 2 != 0 {
+        return None;
+    }
+    let number = |name: &str| match &value[name] {
+        serde_json::Value::Null => Some(None),
+        value => u32::try_from(value.as_u64()?)
+            .ok()
+            .filter(|n| *n > 0)
+            .map(Some),
+    };
+    Some(player::OutputSelection {
+        device_name,
+        first_channel,
+        sample_rate: number("sample_rate")?,
+        buffer_frames: number("buffer_frames")?,
+    })
+}
+
+fn audio_capabilities(
+    devices: &[player::AudioOutputDevice],
+    index: i32,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let device = if index == 0 {
+        devices.iter().find(|device| device.is_default)
+    } else {
+        usize::try_from(index - 1).ok().and_then(|i| devices.get(i))
+    };
+    let pairs = device
+        .map(|device| {
+            (0..device.channels / 2)
+                .map(|i| (i * 2 + 1).to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut rates = vec!["Sistema".into()];
+    let mut buffers = vec!["Sistema".into()];
+    if let Some(device) = device {
+        rates.extend(device.sample_rates.iter().map(u32::to_string));
+        if let (Some(min), Some(max)) = (device.buffer_size_min, device.buffer_size_max) {
+            buffers.extend(
+                [64, 128, 256, 512, 1024, 2048, 4096]
+                    .into_iter()
+                    .filter(|n| *n >= min && *n <= max)
+                    .map(|n| n.to_string()),
+            );
+        }
+    }
+    (pairs, rates, buffers)
+}
+
+fn show_output_selection(
+    window: &AudioWindow,
+    devices: &[player::AudioOutputDevice],
+    selection: &player::OutputSelection,
+) {
+    let index = selection
+        .device_name
+        .as_ref()
+        .and_then(|name| devices.iter().position(|device| &device.name == name))
+        .map_or(0, |i| i + 1);
+    if selection.device_name.is_some() && index == 0 {
+        window.set_message(
+            "La salida guardada no está disponible; se muestra la predeterminada.".into(),
+        );
+    }
+    window.set_device_index(index as i32);
+    window.invoke_device_changed(index as i32);
+    let (pairs, mut rates, mut buffers) = audio_capabilities(devices, index as i32);
+    for (items, value) in [
+        (&mut rates, selection.sample_rate),
+        (&mut buffers, selection.buffer_frames),
+    ] {
+        if let Some(value) = value {
+            let value = value.to_string();
+            if !items.contains(&value) {
+                items.push(value);
+            }
+        }
+    }
+    let model = |items: &[String]| {
+        ModelRc::new(VecModel::from(
+            items
+                .iter()
+                .cloned()
+                .map(SharedString::from)
+                .collect::<Vec<_>>(),
+        ))
+    };
+    window.set_rates(model(&rates));
+    window.set_buffers(model(&buffers));
+    let find = |items: &[String], target: String| {
+        items.iter().position(|s| s == &target).unwrap_or(0) as i32
+    };
+    window.set_pair_index(find(
+        &pairs,
+        (u32::from(selection.first_channel) + 1).to_string(),
+    ));
+    window.set_rate_index(find(
+        &rates,
+        selection
+            .sample_rate
+            .map_or_else(|| "Sistema".into(), |n| n.to_string()),
+    ));
+    window.set_buffer_index(find(
+        &buffers,
+        selection
+            .buffer_frames
+            .map_or_else(|| "Sistema".into(), |n| n.to_string()),
+    ));
+}
+
+/// Match the React scheduler: choose the future loop end closest to the
+/// requested remaining time, with earlier laps winning exact ties.
+fn nearest_loop_end(
+    status: &olooper_core::player_status::PlayerStatus,
+    desired: Duration,
+) -> Option<(Duration, Duration)> {
+    let speed = if status.pitch_lock {
+        1.0
+    } else {
+        f64::from(status.speed_pct) / 100.0
+    };
+    let span = status.loop_end_ms.checked_sub(status.loop_start_ms)? as f64;
+    if !status.loaded || !speed.is_finite() || speed <= 0.0 || span <= 0.0 {
+        return None;
+    }
+    let period = span / speed;
+    let position = status
+        .position_ms
+        .clamp(status.loop_start_ms, status.loop_end_ms);
+    let first = (status.loop_end_ms - position) as f64 / speed;
+    let extra = if status.loop_enabled {
+        ((desired.as_secs_f64() * 1000.0 - first) / period - 0.5 - 1e-9)
+            .ceil()
+            .max(0.0)
+    } else {
+        0.0
+    };
+    Some((
+        Duration::from_secs_f64((first + extra * period) / 1000.0),
+        Duration::from_secs_f64(period / 1000.0),
+    ))
+}
+
+fn random_timing(
+    status: &olooper_core::player_status::PlayerStatus,
+    nominal_remaining: Duration,
+    queued: bool,
+) -> (u64, bool) {
+    // Once queued, the engine commits at the next boundary. Keep following
+    // playback while it prepares the track instead of freezing the display.
+    let desired = if queued {
+        Duration::ZERO
+    } else {
+        nominal_remaining
+    };
+    let (remaining, preload_due) = nearest_loop_end(status, desired)
+        .map(|(target, period)| (target, target <= Duration::from_secs(1).min(period / 2)))
+        .unwrap_or((nominal_remaining, nominal_remaining.is_zero()));
+    let seconds_left = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+    (seconds_left, status.playing && !queued && preload_due)
+}
+
+enum Command {
+    Open(PathBuf),
+    Create(PathBuf),
+    Import(Vec<PathBuf>),
+    ImportConfigured(Vec<PathBuf>, bool, bool),
+    ImportFolder(PathBuf, bool, bool),
+    ImportTablist(String),
+    ImportRandomTablist,
+    CancelImport,
+    SearchTablist(String, usize),
+    ExportTrack(i64, PathBuf),
+    ConvertTrack(i64),
+    AnalyzeBpm(PathBuf, i64),
+    SaveBpm(PathBuf, i64, f64),
+    SetCue(i64, i64, f32),
+    JumpCue(i64),
+    ClearCue(i64),
+    Load(i64),
+    Search(String),
+    Navigate(i32),
+    Playlist(Option<usize>),
+    Favorites,
+    ToggleFavorite(i64),
+    MovePlaylistTrack(i64, i32),
+    Looper(String),
+    DeleteTrack(i64, bool),
+    DeleteLooper(String, bool),
+    DeletePlaylist(usize),
+    CreatePlaylist(String),
+    AddToPlaylist(usize),
+    Play,
+    TogglePlayback,
+    Pause,
+    Seek(f32),
+    SeekRelative(i32),
+    Volume(f32),
+    AdjustVolume(f32),
+    AdjustSpeed(f32),
+    Stop,
+    ToggleLoop,
+    TogglePitchLock,
+    LoopStart,
+    LoopEnd,
+    RandomNow,
+    ConfigureRandom(Option<u64>),
+    SetOutput(player::OutputSelection),
+    TestOutput(player::OutputSelection),
+}
+
+enum Update {
+    Library(String, Vec<TrackRow>),
+    Tracks(Vec<TrackRow>),
+    TrackChanged(usize, TrackRow),
+    Playlists(Vec<String>),
+    Loopers(u64, Vec<LooperData>),
+    LooperCover(u64, usize, image::RgbImage),
+    OutputDevices(Vec<player::AudioOutputDevice>),
+    OutputApplied(player::OutputSelection),
+    AudioMessage(String),
+    MidiInputs(Vec<olooper_core::midi::MidiInputInfo>),
+    MidiOutputs(Vec<olooper_core::midi::MidiOutputInfo>),
+    MidiBindings(Vec<String>),
+    MidiConnected(String),
+    MidiLearning(Option<usize>),
+    MidiNavigation(i32),
+    CueState(u64, bool, [Option<i64>; 4]),
+    MidiMessage(String),
+    Loaded(i64, String, u64, Option<f64>),
+    Artwork(
+        u64,
+        Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>,
+        Option<image::RgbImage>,
+    ),
+    Status(olooper_core::player_status::PlayerStatus),
+    ResetPlayhead,
+    Message(String),
+    ImportFinished(String),
+    ImportCancelable(bool),
+    TablistResults(String, usize, usize, Vec<TablistRow>),
+    TablistSources(Vec<String>),
+    TablistSearchError(String),
+    BpmSuggestion(PathBuf, i64, Result<Option<f64>, String>),
+    BpmSaved(PathBuf, i64, f64),
+    RandomStatus(bool, String),
+    Error(String),
+}
+
+fn tap_tempo(taps: &mut Vec<Instant>, now: Instant) -> Option<f64> {
+    if taps
+        .last()
+        .is_some_and(|last| now.duration_since(*last) > Duration::from_secs(3))
+    {
+        taps.clear();
+    }
+    taps.push(now);
+    if taps.len() > 8 {
+        taps.remove(0);
+    }
+    if taps.len() < 2 {
+        return None;
+    }
+    let bpm = 60.0 * (taps.len() - 1) as f64 / now.duration_since(taps[0]).as_secs_f64();
+    (bpm.is_finite() && (20.0..=300.0).contains(&bpm)).then_some(bpm)
+}
+
+fn cue_state(metadata: &olooper_core::library::SeratoMetadata) -> [Option<i64>; 4] {
+    let mut slots = [Some(0), None, None, None];
+    for cue in &metadata.cues {
+        if (2..=4).contains(&cue.slot) {
+            slots[(cue.slot - 1) as usize] = Some(cue.position_ms);
+        }
+    }
+    slots
+}
+
+fn tablist_sources(tracks: &[Track]) -> Vec<String> {
+    tracks
+        .iter()
+        .filter(|track| track.source_type == "tablist")
+        .map(|track| track.source_path.clone())
+        .collect()
+}
+
+fn mark_downloaded(rows: &mut [TablistRow], sources: &[String]) {
+    let mut counts = HashMap::new();
+    for source in sources {
+        *counts.entry(tablist::route_key(source)).or_insert(0usize) += 1;
+    }
+    for row in rows {
+        let total = row.loops.parse::<usize>().unwrap_or(0);
+        row.downloaded = total > 0
+            && counts
+                .get(tablist::route_key(&row.path))
+                .copied()
+                .unwrap_or(0)
+                >= total;
+    }
+}
+
+fn can_convert_to_mp3(track: &Track) -> bool {
+    track.exists && track.audio_storage == "extracted" && track.codec.eq_ignore_ascii_case("wav")
+}
+
+struct NoTablist;
+impl TablistProvider for NoTablist {
+    fn resolve(&self, _: &str) -> Result<TablistPage, String> {
+        Err("Tablist no está disponible en Slint".into())
+    }
+    fn cover(&self, _: &str, _: &str) -> Result<Vec<u8>, String> {
+        Err("Tablist no está disponible en Slint".into())
+    }
+    fn track(&self, _: &TablistTrack, _: &str) -> Result<Vec<u8>, String> {
+        Err("Tablist no está disponible en Slint".into())
+    }
+}
+
+fn import_tablist(
+    root: &std::path::Path,
+    url: &str,
+    tx: &mpsc::Sender<Update>,
+    job_id: &str,
+) -> Result<String, String> {
+    let job = ImportJob {
+        root: root.to_path_buf(),
+        kind: ImportKind::Tablist,
+        extract_audio: false,
+        copy_source: false,
+        paths: vec![url.to_owned()],
+        cover_path: None,
+        job_id: job_id.to_owned(),
+    };
+    let terminal = std::cell::RefCell::new(None);
+    import_jobs::run_job(&job, &tablist::Provider, |event| {
+        if event.done {
+            let failure = event.error.as_ref().or_else(|| {
+                event
+                    .custom_report
+                    .as_ref()?
+                    .iter()
+                    .find_map(|report| report.error.as_ref())
+            });
+            let summary = match failure {
+                Some(error) => format!("Tablist: {} — {error}", event.detail),
+                None => format!("Tablist: {}", event.detail),
+            };
+            *terminal.borrow_mut() = Some(summary);
+        } else {
+            let _ = tx.send(Update::Message(format!(
+                "Tablist: {} ({}/{})",
+                event.stage, event.current, event.total
+            )));
+        }
+    });
+    terminal
+        .into_inner()
+        .ok_or_else(|| "Tablist no devolvió el resultado de la importación".into())
+}
+
+#[derive(Default)]
+enum Collection {
+    #[default]
+    All,
+    Playlist(usize),
+    Favorites,
+    Looper(String),
+}
+
+fn looper_key(track: &Track) -> &str {
+    if track.source_type == "custom" {
+        "__olooper_custom_audio__"
+    } else {
+        &track.source_hash
+    }
+}
+
+struct LooperData {
+    key: String,
+    title: String,
+    count: i32,
+    downloaded: bool,
+}
+
+fn looper_rows(tracks: &[Track]) -> Vec<LooperData> {
+    let mut groups = HashMap::new();
+    for track in tracks {
+        let key = looper_key(track);
+        let group = groups.entry(key).or_insert_with(|| LooperData {
+            key: key.into(),
+            title: if track.source_type == "custom" {
+                "Audios importados".into()
+            } else {
+                track.looper_name.clone().into()
+            },
+            count: 0,
+            downloaded: false,
+        });
+        group.count += 1;
+        group.downloaded |= track.source_type == "tablist" || track.audio_storage == "extracted";
+    }
+    let mut rows: Vec<_> = groups.into_values().collect();
+    rows.sort_by(|a, b| (&a.title, &a.key).cmp(&(&b.title, &b.key)));
+    rows
+}
+
+#[derive(Default)]
+struct CatalogFilter {
+    indices: HashMap<i64, usize>,
+    terms: Vec<[String; 3]>,
+}
+
+impl CatalogFilter {
+    fn track<'a>(&self, tracks: &'a [Track], id: i64) -> Option<&'a Track> {
+        self.indices
+            .get(&id)
+            .and_then(|&index| tracks.get(index))
+            .filter(|track| track.id == id)
+    }
+
+    fn new(tracks: &[Track]) -> Self {
+        Self {
+            indices: tracks
+                .iter()
+                .enumerate()
+                .map(|(index, track)| (track.id, index))
+                .collect(),
+            terms: tracks.iter().map(Self::terms).collect(),
+        }
+    }
+
+    fn terms(track: &Track) -> [String; 3] {
+        [&track.title, &track.looper_name, &track.tags].map(|text| text.to_lowercase())
+    }
+
+    fn matching_indices(
+        &self,
+        tracks: &[Track],
+        query: &str,
+        collection: &Collection,
+        playlists: &[Playlist],
+    ) -> Vec<usize> {
+        let query = query.trim().to_lowercase();
+        let matches = |index: usize| {
+            query.is_empty() || self.terms[index].iter().any(|text| text.contains(&query))
+        };
+        if let Collection::Playlist(index) = collection {
+            return playlists[*index]
+                .track_ids
+                .iter()
+                .filter_map(|id| self.indices.get(id).copied())
+                .filter(|&index| matches(index))
+                .collect();
+        }
+        tracks
+            .iter()
+            .enumerate()
+            .filter(|(index, track)| {
+                let in_collection = match collection {
+                    Collection::Favorites => track.favorite,
+                    Collection::Looper(key) => looper_key(track) == key,
+                    _ => true,
+                };
+                in_collection && matches(*index)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+}
+
+fn visible_labels(tracks: &[Track], visible: &[usize]) -> Vec<TrackRow> {
+    visible
+        .iter()
+        .map(|&index| {
+            let track = &tracks[index];
+            TrackRow {
+                key: track.id.to_string().into(),
+                title: track.title.clone().into(),
+                storage_label: match track.audio_storage.as_str() {
+                    "embedded" => "FROM SOURCE",
+                    "extracted" => "AUDIO",
+                    _ => "",
+                }
+                .into(),
+                format_label: track.codec.to_ascii_uppercase().into(),
+                duration: time(track.duration_ms.max(0) as u64).into(),
+                can_convert: can_convert_to_mp3(track),
+                bpm: track
+                    .bpm
+                    .map_or_else(|| "—".into(), |bpm| format!("{bpm:.1}").into()),
+                looper: track.looper_name.clone().into(),
+                available: track.exists,
+                favorite: track.favorite,
+            }
+        })
+        .collect()
+}
+
+fn random_candidate<'a>(
+    tracks: &'a [Track],
+    visible: &[usize],
+    selected_id: Option<i64>,
+    rng: &mut impl rand::Rng,
+) -> Option<&'a Track> {
+    let candidates = || {
+        visible
+            .iter()
+            .filter_map(|&index| tracks.get(index))
+            .filter(|track| track.exists && Some(track.id) != selected_id)
+    };
+    let count = candidates().count();
+    if count == 0 {
+        None
+    } else {
+        candidates().nth(rng.random_range(0..count))
+    }
+}
+
+fn waveform_pixels(peaks: &[f32]) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
+    let mut pixels = slint::SharedPixelBuffer::new(peaks.len() as u32, WAVEFORM_HEIGHT);
+    if peaks.is_empty() {
+        return pixels;
+    }
+    let half = WAVEFORM_HEIGHT as f32 / 2.0;
+    for (y, row) in pixels
+        .make_mut_slice()
+        .chunks_exact_mut(peaks.len())
+        .enumerate()
+    {
+        let distance = (y as f32 + 0.5 - half).abs();
+        let shade = distance / half;
+        for (pixel, peak) in row.iter_mut().zip(peaks) {
+            *pixel = slint::Rgba8Pixel {
+                r: (40.0 + 78.0 * shade) as u8,
+                g: (100.0 + 101.0 * shade) as u8,
+                b: (165.0 + 90.0 * shade) as u8,
+                a: ((peak * (half - 2.0) - distance + 0.5).clamp(0.0, 1.0) * 255.0) as u8,
+            };
+        }
+    }
+    pixels
+}
+
+fn load_cover(root: &std::path::Path, source_hash: &str) -> Option<image::RgbImage> {
+    let bytes = Library::read_group_cover(root, source_hash).ok()??;
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.into_rgb8())
+}
+
+fn refresh_loopers(
+    tracks: &[Track],
+    root: &std::path::Path,
+    tx: &mpsc::Sender<Update>,
+    requests: &mpsc::Sender<(u64, PathBuf, Vec<String>)>,
+    generation: &AtomicU64,
+) {
+    let rows = looper_rows(tracks);
+    let keys = rows.iter().map(|row| row.key.to_string()).collect();
+    let epoch = generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = tx.send(Update::Loopers(epoch, rows));
+    let _ = requests.send((epoch, root.to_owned(), keys));
+}
+
+fn cover_worker(
+    rx: mpsc::Receiver<(u64, PathBuf, Vec<String>)>,
+    tx: mpsc::Sender<Update>,
+    generation: Arc<AtomicU64>,
+) {
+    while let Ok((epoch, root, keys)) = rx.recv() {
+        for (index, key) in keys.into_iter().enumerate() {
+            if generation.load(Ordering::SeqCst) != epoch {
+                break;
+            }
+            if let Some(cover) = load_cover(&root, &key) {
+                let thumbnail = image::imageops::thumbnail(&cover, 32, 32);
+                if tx
+                    .send(Update::LooperCover(epoch, index, thumbnail))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+struct TrackLoad {
+    track: Track,
+    autoplay: bool,
+    boundary: bool,
+}
+
+fn load_track(
+    library: &Library,
+    engine: &player::EngineClient,
+    track: &Track,
+    autoplay: bool,
+    boundary: bool,
+) -> Result<TrackLoad, String> {
+    engine.load_request(library.playback_request(track.id)?.at_loop_end(boundary))?;
+    Ok(TrackLoad {
+        track: track.clone(),
+        autoplay,
+        boundary,
+    })
+}
+
+struct ArtworkRequest {
+    generation: u64,
+    root: PathBuf,
+    cache: Option<PathBuf>,
+    track: Track,
+}
+
+struct PreparedLibrary {
+    library: Library,
+    tracks: Vec<Track>,
+    filter: CatalogFilter,
+    playlists: Vec<Playlist>,
+    waveform_cache: Option<PathBuf>,
+}
+
+fn prepare_library(path: PathBuf, create: bool) -> Result<PreparedLibrary, String> {
+    if create {
+        if std::fs::read_dir(&path)
+            .map_err(|error| error.to_string())?
+            .next()
+            .is_some()
+        {
+            return Err("Para crear una biblioteca selecciona una carpeta vacía.".into());
+        }
+    } else if !path.join("olooper.db").is_file() {
+        return Err(
+            "La carpeta no contiene olooper.db; no se ha creado ninguna biblioteca.".into(),
+        );
+    }
+    let library = Library::open(&path)?;
+    let tracks = library.list_tracks()?;
+    let filter = CatalogFilter::new(&tracks);
+    Ok(PreparedLibrary {
+        tracks,
+        filter,
+        playlists: library.list_playlists()?,
+        waveform_cache: library
+            .cache_directory(&[".olooper-cache", "waveforms"])
+            .ok(),
+        library,
+    })
+}
+
+fn artwork_worker(
+    rx: mpsc::Receiver<ArtworkRequest>,
+    tx: mpsc::Sender<Update>,
+    engine: player::EngineClient,
+) {
+    while let Ok(first) = rx.recv() {
+        let request = rx.try_iter().last().unwrap_or(first);
+        let wave = request.cache.and_then(|cache| {
+            engine
+                .waveform_peaks(&request.track.playback_path, WAVEFORM_BUCKETS, &cache)
+                .ok()
+                .filter(|data| !data.peaks.is_empty())
+                .map(|data| waveform_pixels(&data.peaks))
+        });
+        let cover = load_cover(&request.root, &request.track.source_hash);
+        if tx
+            .send(Update::Artwork(request.generation, wave, cover))
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+fn guard_background<T>(operation: &str, run: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .map_err(|_| format!("{operation} terminó inesperadamente; puedes intentarlo de nuevo."))
+}
+
+fn index_import_result(
+    result: Result<(String, Vec<Track>), String>,
+) -> Result<(String, Vec<Track>, CatalogFilter), String> {
+    result.map(|(summary, tracks)| {
+        let filter = CatalogFilter::new(&tracks);
+        (summary, tracks, filter)
+    })
+}
+
+fn reconcile_favorites(tracks: &mut [Track], filter: &CatalogFilter, changed: &HashMap<i64, bool>) {
+    for (&id, &favorite) in changed {
+        if let Some(track) = filter
+            .indices
+            .get(&id)
+            .and_then(|&index| tracks.get_mut(index))
+        {
+            if track.id == id {
+                track.favorite = favorite;
+            }
+        }
+    }
+}
+
+fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
+    static IMPORT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let (cover_tx, cover_rx) = mpsc::channel();
+    let cover_generation = Arc::new(AtomicU64::new(0));
+    let cover_updates = tx.clone();
+    let cover_epoch = Arc::clone(&cover_generation);
+    std::thread::spawn(move || cover_worker(cover_rx, cover_updates, cover_epoch));
+    let engine = player::spawn();
+    let (artwork, artwork_rx) = mpsc::channel();
+    let artwork_engine = engine.clone();
+    let artwork_tx = tx.clone();
+    std::thread::spawn(move || artwork_worker(artwork_rx, artwork_tx, artwork_engine));
+    let (import_done, import_results) =
+        mpsc::channel::<Result<(String, Vec<Track>, CatalogFilter), String>>();
+    let (library_ready, library_results) = mpsc::channel::<Result<PreparedLibrary, String>>();
+    let mut importing = false;
+    let mut favorites_during_import = HashMap::new();
+    let mut active_import: Option<String> = None;
+    let mut opening = false;
+    let mut library: Option<Library> = None;
+    let mut waveform_cache = None;
+    let mut tracks: Vec<Track> = Vec::new();
+    let mut filter = CatalogFilter::default();
+    let mut visible: Vec<usize> = Vec::new();
+    let mut query = String::new();
+    let mut selected_id: Option<i64> = None;
+    let mut playlists: Vec<Playlist> = Vec::new();
+    let mut collection = Collection::All;
+    let mut random_interval: Option<Duration> = None;
+    let mut random_remaining = Duration::ZERO;
+    let mut random_last_tick = Instant::now();
+    let mut pending: Option<TrackLoad> = None;
+    let mut last_status = Instant::now();
+    let mut last_random_status = None;
+    let mut poll_timeout = IDLE_INTERVAL;
+    loop {
+        if let Ok(result) = library_results.try_recv() {
+            opening = false;
+            match result.and_then(|prepared| engine.unload().map(|_| prepared)) {
+                Ok(prepared) => {
+                    pending = None;
+                    tracks = prepared.tracks;
+                    filter = prepared.filter;
+                    playlists = prepared.playlists;
+                    collection = Collection::All;
+                    visible = filter.matching_indices(&tracks, &query, &collection, &playlists);
+                    selected_id = None;
+                    waveform_cache = prepared.waveform_cache;
+                    let label = prepared.library.root.display().to_string();
+                    library = Some(prepared.library);
+                    let _ = tx.send(Update::TablistSources(tablist_sources(&tracks)));
+                    let _ = tx.send(Update::Library(label, visible_labels(&tracks, &visible)));
+                    refresh_loopers(
+                        &tracks,
+                        &library.as_ref().unwrap().root,
+                        &tx,
+                        &cover_tx,
+                        &cover_generation,
+                    );
+                    let _ = tx.send(Update::Playlists(
+                        playlists.iter().map(|p| p.name.clone()).collect(),
+                    ));
+                }
+                Err(error) => {
+                    let _ = tx.send(Update::Error(error));
+                }
+            }
+        }
+        if let Ok(result) = import_results.try_recv() {
+            importing = false;
+            active_import = None;
+            let _ = tx.send(Update::ImportCancelable(false));
+            let result = result.map(|(summary, mut refreshed, refreshed_filter)| {
+                reconcile_favorites(&mut refreshed, &refreshed_filter, &favorites_during_import);
+                tracks = refreshed;
+                filter = refreshed_filter;
+                let _ = tx.send(Update::TablistSources(tablist_sources(&tracks)));
+                visible = filter.matching_indices(&tracks, &query, &collection, &playlists);
+                let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
+                if let Some(library) = &library {
+                    refresh_loopers(&tracks, &library.root, &tx, &cover_tx, &cover_generation);
+                }
+                summary
+            });
+            favorites_during_import.clear();
+            let _ = tx.send(Update::ImportFinished(
+                result.unwrap_or_else(|error| format!("Error: {error}")),
+            ));
+        }
+        match rx.recv_timeout(poll_timeout) {
+            Ok(command) => {
+                let result = (|| -> Result<(), String> {
+                    let create_requested = matches!(&command, Command::Create(_));
+                    if pending.as_ref().is_some_and(|load| load.boundary)
+                        && matches!(
+                            &command,
+                            Command::Pause
+                                | Command::TogglePlayback
+                                | Command::Stop
+                                | Command::Seek(_)
+                                | Command::SeekRelative(_)
+                                | Command::JumpCue(_)
+                                | Command::AdjustSpeed(_)
+                                | Command::ToggleLoop
+                                | Command::TogglePitchLock
+                                | Command::LoopStart
+                                | Command::LoopEnd
+                                | Command::Search(_)
+                                | Command::Playlist(_)
+                                | Command::Favorites
+                                | Command::Looper(_)
+                        )
+                    {
+                        engine.cancel_boundary_load()?;
+                        pending = None;
+                    }
+                    match command {
+                        Command::Open(path) | Command::Create(path) => {
+                            if importing {
+                                return Err("Espera a que termine la importación".into());
+                            }
+                            if opening {
+                                return Err("Ya se está abriendo una biblioteca".into());
+                            }
+                            opening = true;
+                            let _ = tx.send(Update::Message("Abriendo biblioteca…".into()));
+                            let ready = library_ready.clone();
+                            std::thread::spawn(move || {
+                                let result =
+                                    guard_background("La apertura de la biblioteca", || {
+                                        prepare_library(path, create_requested)
+                                    })
+                                    .and_then(|result| result);
+                                let _ = ready.send(result);
+                            });
+                        }
+                        Command::Import(_)
+                        | Command::ImportConfigured(..)
+                        | Command::ImportFolder(..)
+                        | Command::ImportTablist(_)
+                        | Command::ImportRandomTablist => {
+                            if opening {
+                                return Err("Espera a que se abra la biblioteca".into());
+                            }
+                            if importing {
+                                return Err("Ya hay una importación activa".into());
+                            }
+                            let root = library
+                                .as_ref()
+                                .ok_or("Selecciona primero una biblioteca")?
+                                .root
+                                .clone();
+                            importing = true;
+                            favorites_during_import.clear();
+                            let sequence = IMPORT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                            let batch_id = format!("slint-{}-{sequence}", std::process::id());
+                            active_import = Some(batch_id.clone());
+                            let _ = tx.send(Update::ImportCancelable(true));
+                            let tablist_sources = tracks
+                                .iter()
+                                .filter(|track| track.source_type == "tablist")
+                                .map(|track| track.source_path.clone())
+                                .collect::<Vec<_>>();
+                            let done = import_done.clone();
+                            let tx = tx.clone();
+                            std::thread::spawn(move || {
+                                let context_result = guard_background("La importación", || import_jobs::with_import_context(
+                                    &batch_id,
+                                    || {
+                                        let (paths, extract_audio, copy_source) = match command {
+                                            Command::Import(paths) => (paths, false, false),
+                                            Command::ImportConfigured(paths, extract, copy) => {
+                                                (paths, extract, copy)
+                                            }
+                                            Command::ImportFolder(path, extract, copy) => {
+                                                match olooper_core::import_folder::scan_checked(
+                                                    &path,
+                                                    olooper_core::cancellation::check_cancelled,
+                                                ) {
+                                                    Ok(paths) if !paths.is_empty() => (
+                                                        paths
+                                                            .into_iter()
+                                                            .map(PathBuf::from)
+                                                            .collect(),
+                                                        extract,
+                                                        copy,
+                                                    ),
+                                                    Ok(_) => {
+                                                        let _ = done.send(Err(
+                                                    "La carpeta no contiene archivos SWF/EXE."
+                                                        .into(),
+                                                ));
+                                                        return;
+                                                    }
+                                                    Err(error) => {
+                                                        let _ = done.send(Err(error));
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                            Command::ImportTablist(url) => {
+                                                let result =
+                                                    import_tablist(&root, &url, &tx, &batch_id)
+                                                        .and_then(|summary| {
+                                                            Library::read_tracks(&root)
+                                                                .map(|tracks| (summary, tracks))
+                                                        });
+                                                let _ = done.send(index_import_result(result));
+                                                return;
+                                            }
+                                            Command::ImportRandomTablist => {
+                                                let _ = tx.send(Update::Message(
+                                                    "Buscando un looper aleatorio en Tablist…"
+                                                        .into(),
+                                                ));
+                                                let result = tablist::random_looper(
+                                                    &tablist_sources,
+                                                )
+                                                .and_then(|row| {
+                                                    let _ = tx.send(Update::Message(format!(
+                                                        "Descargando {}…",
+                                                        row.title
+                                                    )));
+                                                    olooper_core::cancellation::check_cancelled()?;
+                                                    import_tablist(&root, &row.url, &tx, &batch_id)
+                                                })
+                                                .and_then(|summary| {
+                                                    Library::read_tracks(&root)
+                                                        .map(|tracks| (summary, tracks))
+                                                });
+                                                let _ = done.send(index_import_result(result));
+                                                return;
+                                            }
+                                            _ => unreachable!(),
+                                        };
+                                        let mut summaries = Vec::new();
+                                        for path in &paths {
+                                            if olooper_core::cancellation::check_cancelled()
+                                                .is_err()
+                                            {
+                                                summaries.push("Importación cancelada; se conservan los resultados anteriores.".into());
+                                                break;
+                                            }
+                                            let Some(path_text) = path.to_str() else {
+                                                summaries.push(format!(
+                                                    "Ruta no válida: {}",
+                                                    path.display()
+                                                ));
+                                                continue;
+                                            };
+                                            let kind = match path
+                                                .extension()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("")
+                                                .to_ascii_lowercase()
+                                                .as_str()
+                                            {
+                                                "swf" => ImportKind::Swf,
+                                                "exe" => ImportKind::Exe,
+                                                "wav" | "mp3" | "aif" | "aiff" | "m4a" | "aac"
+                                                | "flac" | "ogg" => ImportKind::Custom,
+                                                _ => {
+                                                    summaries.push(format!(
+                                                        "Formato no admitido: {}",
+                                                        path.display()
+                                                    ));
+                                                    continue;
+                                                }
+                                            };
+                                            let job = ImportJob {
+                                                root: root.clone(),
+                                                kind,
+                                                extract_audio,
+                                                copy_source,
+                                                paths: vec![path_text.into()],
+                                                cover_path: None,
+                                                job_id: batch_id.clone(),
+                                            };
+                                            let terminal = std::cell::RefCell::new(None);
+                                            import_jobs::run_job(&job, &NoTablist, |event| {
+                                                if event.done {
+                                                    *terminal.borrow_mut() = Some(event);
+                                                } else {
+                                                    let _ = tx.send(Update::Message(format!(
+                                                        "Importando {}: {} ({}/{})",
+                                                        path.display(),
+                                                        event.stage,
+                                                        event.current,
+                                                        event.total
+                                                    )));
+                                                }
+                                            });
+                                            match terminal.into_inner() {
+                                                Some(event) => {
+                                                    if let Some(error) = event.error {
+                                                        summaries.push(format!(
+                                                            "{}: {error}",
+                                                            path.display()
+                                                        ));
+                                                    }
+                                                    if let Some(report) = event.report {
+                                                        summaries.push(format!(
+                                                    "{}: {} añadidas, {} existentes, {} fallidas{}",
+                                                    path.display(),
+                                                    report.added,
+                                                    report.already_there,
+                                                    report.failed.len(),
+                                                    report.failed.first().map_or_else(
+                                                        String::new,
+                                                        |e| format!(" ({})", e.reason)
+                                                    )
+                                                ));
+                                                    }
+                                                    if let Some(reports) = event.custom_report {
+                                                        for report in reports {
+                                                            summaries.push(if report.added {
+                                                                format!(
+                                                                    "{}: añadida",
+                                                                    path.display()
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "{}: {}",
+                                                                    path.display(),
+                                                                    report.error.unwrap_or_else(
+                                                                        || {
+                                                                            "ya existente".into()
+                                                                        }
+                                                                    )
+                                                                )
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                                None => summaries.push(format!(
+                                                    "{}: sin resultado final",
+                                                    path.display()
+                                                )),
+                                            }
+                                        }
+                                        let result = Library::read_tracks(&root)
+                                            .map(|tracks| (summaries.join(" | "), tracks));
+                                        let _ = done.send(index_import_result(result));
+                                    },
+                                )).and_then(|result| result);
+                                if let Err(error) = context_result {
+                                    let result = Library::read_tracks(&root)
+                                        .map(|tracks| (error.clone(), tracks))
+                                        .map_err(|refresh_error| {
+                                            format!("{error} No se pudo actualizar el catálogo: {refresh_error}")
+                                        });
+                                    let _ = done.send(index_import_result(result));
+                                }
+                            });
+                        }
+                        Command::CancelImport => {
+                            if let Some(id) = &active_import {
+                                import_jobs::cancel(id.clone())?;
+                                let _ = tx.send(Update::Message("Cancelando importación…".into()));
+                                let _ = tx.send(Update::ImportCancelable(false));
+                            }
+                        }
+                        Command::SearchTablist(query, offset) => {
+                            let tx = tx.clone();
+                            std::thread::spawn(move || {
+                                let update = match tablist::search(&query, offset) {
+                                    Ok((total, rows)) => {
+                                        Update::TablistResults(query, offset, total, rows)
+                                    }
+                                    Err(error) => Update::TablistSearchError(error),
+                                };
+                                let _ = tx.send(update);
+                            });
+                        }
+                        Command::ExportTrack(id, destination) => {
+                            let root = library
+                                .as_ref()
+                                .ok_or("Selecciona primero una biblioteca")?
+                                .root
+                                .clone();
+                            let tx = tx.clone();
+                            std::thread::spawn(move || {
+                                let message = Library::open(&root)
+                                    .and_then(|library| library.export_tracks(&[id], &destination))
+                                    .map(|count| {
+                                        format!(
+                                            "{count} audio exportado a {}.",
+                                            destination.display()
+                                        )
+                                    })
+                                    .unwrap_or_else(|error| format!("Error al exportar: {error}"));
+                                let _ = tx.send(Update::Message(message));
+                            });
+                        }
+                        Command::ConvertTrack(id) => {
+                            if importing || opening {
+                                return Err("Espera a que termine la operación en curso.".into());
+                            }
+                            let root = library
+                                .as_ref()
+                                .ok_or("Selecciona primero una biblioteca")?
+                                .root
+                                .clone();
+                            if !tracks
+                                .iter()
+                                .any(|track| track.id == id && can_convert_to_mp3(track))
+                            {
+                                return Err(
+                                    "Solo se pueden convertir archivos WAV administrados.".into()
+                                );
+                            }
+                            importing = true;
+                            favorites_during_import.clear();
+                            let done = import_done.clone();
+                            std::thread::spawn(move || {
+                                let result = Library::open(&root)
+                                    .and_then(|library| library.convert_wav_to_mp3_320(id))
+                                    .and_then(|track| {
+                                        Library::read_tracks(&root).map(|tracks| {
+                                            (
+                                                format!(
+                                                    "«{}» convertido a MP3 (320 kbps).",
+                                                    track.title
+                                                ),
+                                                tracks,
+                                            )
+                                        })
+                                    });
+                                let _ = done.send(index_import_result(result));
+                            });
+                        }
+                        Command::SetCue(id, slot, fraction) => {
+                            if selected_id != Some(id) {
+                                return Err(
+                                    "La pista activa ha cambiado; no se modificó el CUE.".into()
+                                );
+                            }
+                            let root = library
+                                .as_ref()
+                                .ok_or("Selecciona primero una biblioteca")?
+                                .root
+                                .clone();
+                            let duration = filter
+                                .track(&tracks, id)
+                                .ok_or("Pista no encontrada")?
+                                .duration_ms;
+                            let position =
+                                (duration as f64 * f64::from(fraction.clamp(0.0, 1000.0)) / 1000.0)
+                                    .round() as i64;
+                            let generation = engine.status()?.generation;
+                            let tx = tx.clone();
+                            std::thread::spawn(move || {
+                                let message = Library::open(&root)
+                                    .and_then(|library| {
+                                        library.set_serato_cue(id, slot, Some(position))
+                                    })
+                                    .map(|metadata| {
+                                        let _ = tx.send(Update::CueState(
+                                            generation,
+                                            true,
+                                            cue_state(&metadata),
+                                        ));
+                                        format!(
+                                            "CUE {slot} guardado en {:.2} s.",
+                                            position as f64 / 1000.0
+                                        )
+                                    })
+                                    .unwrap_or_else(|error| {
+                                        format!("No se pudo guardar CUE {slot}: {error}")
+                                    });
+                                let _ = tx.send(Update::Message(message));
+                            });
+                        }
+                        Command::JumpCue(slot) => {
+                            let id = selected_id.ok_or("Selecciona primero una pista")?;
+                            let lib = library
+                                .as_ref()
+                                .ok_or("Selecciona primero una biblioteca")?;
+                            let track = filter
+                                .indices
+                                .get(&id)
+                                .map(|&index| &tracks[index])
+                                .ok_or("Pista no encontrada")?;
+                            if !(1..=4).contains(&slot)
+                                || (track.audio_storage == "embedded" && slot != 1)
+                            {
+                                return Err("Esta pista no admite ese CUE.".into());
+                            }
+                            let metadata = lib.get_serato_metadata(id)?;
+                            if let Some(cue) = metadata.cues.iter().find(|cue| cue.slot == slot) {
+                                let status = engine.seek(cue.position_ms.max(0) as u64)?;
+                                let _ = tx.send(Update::ResetPlayhead);
+                                let _ = tx.send(Update::Status(status));
+                            } else if slot > 1 {
+                                let position = engine.status()?.position_ms as i64;
+                                let generation = engine.status()?.generation;
+                                let root = lib.root.clone();
+                                let tx = tx.clone();
+                                std::thread::spawn(move || {
+                                    match Library::open(&root).and_then(|lib| {
+                                        lib.set_serato_cue(id, slot, Some(position))
+                                    }) {
+                                        Ok(metadata) => {
+                                            let _ = tx.send(Update::CueState(
+                                                generation,
+                                                true,
+                                                cue_state(&metadata),
+                                            ));
+                                            let _ = tx.send(Update::Message(format!(
+                                                "CUE {slot} guardado."
+                                            )));
+                                        }
+                                        Err(error) => {
+                                            let _ = tx.send(Update::Error(error));
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        Command::ClearCue(slot) => {
+                            if !(2..=4).contains(&slot) {
+                                return Err("CUE 1 es fijo.".into());
+                            }
+                            let id = selected_id.ok_or("Selecciona primero una pista")?;
+                            let root = library
+                                .as_ref()
+                                .ok_or("Selecciona primero una biblioteca")?
+                                .root
+                                .clone();
+                            let generation = engine.status()?.generation;
+                            let tx = tx.clone();
+                            std::thread::spawn(move || {
+                                let message = Library::open(&root)
+                                    .and_then(|library| library.set_serato_cue(id, slot, None))
+                                    .map(|metadata| {
+                                        let _ = tx.send(Update::CueState(
+                                            generation,
+                                            true,
+                                            cue_state(&metadata),
+                                        ));
+                                        format!("CUE {slot} borrado.")
+                                    })
+                                    .unwrap_or_else(|error| {
+                                        format!("No se pudo borrar CUE {slot}: {error}")
+                                    });
+                                let _ = tx.send(Update::Message(message));
+                            });
+                        }
+                        Command::Load(id) => {
+                            if let Some(load) = pending
+                                .as_mut()
+                                .filter(|load| !load.boundary && load.track.id == id)
+                            {
+                                load.autoplay = true;
+                                return Ok(());
+                            }
+                            if pending.is_none() && selected_id == Some(id) {
+                                engine.play()?;
+                                return Ok(());
+                            }
+                            engine.cancel_boundary_load()?;
+                            let track = filter.track(&tracks, id).ok_or("Pista no encontrada")?;
+                            pending = Some(load_track(
+                                library.as_ref().ok_or("Biblioteca no seleccionada")?,
+                                &engine,
+                                track,
+                                true,
+                                false,
+                            )?);
+                            let _ = tx.send(Update::Message(format!("Cargando {}…", track.title)));
+                        }
+                        Command::AnalyzeBpm(root, id) => {
+                            let library = library.as_ref().ok_or("Biblioteca no seleccionada")?;
+                            if library.root != root || opening || importing {
+                                return Err("La biblioteca ha cambiado o está ocupada".into());
+                            }
+                            let tx = tx.clone();
+                            std::thread::spawn(move || {
+                                let result = guard_background("El análisis BPM", || {
+                                    Library::open(&root)
+                                        .and_then(|library| library.analyze_bpm(id))
+                                        .map(|suggestion| suggestion.bpm)
+                                })
+                                .and_then(|result| result);
+                                let _ = tx.send(Update::BpmSuggestion(root, id, result));
+                            });
+                        }
+                        Command::SaveBpm(root, id, bpm) => {
+                            let library = library.as_ref().ok_or("Biblioteca no seleccionada")?;
+                            if library.root != root || opening || importing {
+                                return Err("La biblioteca ha cambiado o está ocupada".into());
+                            }
+                            let index = *filter.indices.get(&id).ok_or("Pista no encontrada")?;
+                            tracks[index] = library.update_bpm(id, bpm, None, true)?;
+                            for (row, _) in visible.iter().enumerate().filter(|(_, i)| **i == index)
+                            {
+                                if let Some(label) = visible_labels(&tracks, &[index]).pop() {
+                                    let _ = tx.send(Update::TrackChanged(row, label));
+                                }
+                            }
+                            let _ = tx.send(Update::BpmSaved(root, id, bpm));
+                        }
+                        Command::Search(text) => {
+                            query = text;
+                            visible =
+                                filter.matching_indices(&tracks, &query, &collection, &playlists);
+                            let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
+                        }
+                        Command::ToggleFavorite(id) => {
+                            let library = library.as_ref().ok_or("Biblioteca no seleccionada")?;
+                            let index = *filter.indices.get(&id).ok_or("Pista no encontrada")?;
+                            let track = &mut tracks[index];
+                            let previous_terms = filter.terms[index].clone();
+                            *track = library.set_favorite(id, !track.favorite)?;
+                            if importing {
+                                favorites_during_import.insert(id, track.favorite);
+                            }
+                            filter.terms[index] = CatalogFilter::terms(track);
+                            if matches!(collection, Collection::Favorites)
+                                || previous_terms != filter.terms[index]
+                            {
+                                visible = filter.matching_indices(
+                                    &tracks,
+                                    &query,
+                                    &collection,
+                                    &playlists,
+                                );
+                                let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
+                            } else {
+                                for (row, _) in
+                                    visible.iter().enumerate().filter(|(_, i)| **i == index)
+                                {
+                                    if let Some(label) = visible_labels(&tracks, &[index]).pop() {
+                                        let _ = tx.send(Update::TrackChanged(row, label));
+                                    }
+                                }
+                            }
+                        }
+                        Command::DeleteTrack(..) | Command::DeleteLooper(..) => {
+                            if importing || opening {
+                                return Err("Espera a que termine la operación en curso".into());
+                            }
+                            let library = library.as_ref().ok_or("Biblioteca no seleccionada")?;
+                            engine.unload()?;
+                            pending = None;
+                            selected_id = None;
+                            let result = match command {
+                                Command::DeleteTrack(id, files) => {
+                                    library.remove_track_with_files(id, files).map(|_| ())
+                                }
+                                Command::DeleteLooper(key, files) => {
+                                    let downloaded = tracks.iter().any(|track| {
+                                        track.source_hash == key
+                                            && (track.source_type == "tablist"
+                                                || track.audio_storage == "extracted")
+                                    });
+                                    library
+                                        .remove_looper_with_files(&key, files || downloaded)
+                                        .map(|_| ())
+                                }
+                                _ => unreachable!(),
+                            };
+                            tracks = library.list_tracks()?;
+                            playlists = library.list_playlists()?;
+                            filter = CatalogFilter::new(&tracks);
+                            collection = Collection::All;
+                            visible =
+                                filter.matching_indices(&tracks, &query, &collection, &playlists);
+                            let _ = tx.send(Update::Library(
+                                library.root.display().to_string(),
+                                visible_labels(&tracks, &visible),
+                            ));
+                            let _ = tx.send(Update::TablistSources(tablist_sources(&tracks)));
+                            let _ = tx.send(Update::Playlists(
+                                playlists.iter().map(|p| p.name.clone()).collect(),
+                            ));
+                            refresh_loopers(
+                                &tracks,
+                                &library.root,
+                                &tx,
+                                &cover_tx,
+                                &cover_generation,
+                            );
+                            result?;
+                            let _ = tx.send(Update::Message("Eliminado de la biblioteca.".into()));
+                        }
+                        Command::DeletePlaylist(index) => {
+                            if importing || opening {
+                                return Err("Espera a que termine la operación en curso".into());
+                            }
+                            let library = library.as_ref().ok_or("Biblioteca no seleccionada")?;
+                            let playlist = playlists.get(index).ok_or("Playlist no encontrada")?;
+                            library.remove_playlist(playlist.id)?;
+                            playlists = library.list_playlists()?;
+                            collection = Collection::All;
+                            visible =
+                                filter.matching_indices(&tracks, &query, &collection, &playlists);
+                            let _ = tx.send(Update::Playlists(
+                                playlists.iter().map(|p| p.name.clone()).collect(),
+                            ));
+                            let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
+                            let _ = tx.send(Update::Message(
+                                "Playlist eliminada; las pistas se conservan.".into(),
+                            ));
+                        }
+                        Command::MovePlaylistTrack(id, direction) => {
+                            let Collection::Playlist(index) = &collection else {
+                                return Err("Selecciona una playlist".into());
+                            };
+                            let playlist = playlists.get(*index).ok_or("Playlist no encontrada")?;
+                            let mut order = playlist.track_ids.clone();
+                            let current = order
+                                .iter()
+                                .position(|&track| track == id)
+                                .ok_or("La pista ya no está en la playlist")?;
+                            let target = current as i64 + i64::from(direction);
+                            if !matches!(direction, -1 | 1)
+                                || target < 0
+                                || target >= order.len() as i64
+                            {
+                                return Ok(());
+                            }
+                            library
+                                .as_ref()
+                                .ok_or("Biblioteca no seleccionada")?
+                                .reorder_playlist(playlist.id, &{
+                                    order.swap(current, target as usize);
+                                    order
+                                })?;
+                            playlists = library.as_ref().unwrap().list_playlists()?;
+                            visible =
+                                filter.matching_indices(&tracks, &query, &collection, &playlists);
+                            let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
+                        }
+                        Command::Playlist(_) | Command::Favorites | Command::Looper(_) => {
+                            collection = match command {
+                                Command::Playlist(Some(index)) if index < playlists.len() => {
+                                    Collection::Playlist(index)
+                                }
+                                Command::Playlist(Some(_)) => {
+                                    return Err("Playlist no encontrada".into())
+                                }
+                                Command::Playlist(None) => Collection::All,
+                                Command::Favorites => Collection::Favorites,
+                                Command::Looper(key) => Collection::Looper(key),
+                                _ => unreachable!(),
+                            };
+                            visible =
+                                filter.matching_indices(&tracks, &query, &collection, &playlists);
+                            let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
+                        }
+                        Command::CreatePlaylist(name) => {
+                            let name = name.trim();
+                            if name.is_empty() {
+                                return Err("Escribe un nombre para la playlist".into());
+                            }
+                            let library = library.as_ref().ok_or("Biblioteca no seleccionada")?;
+                            library.create_playlist(name)?;
+                            playlists = library.list_playlists()?;
+                            let _ = tx.send(Update::Playlists(
+                                playlists.iter().map(|p| p.name.clone()).collect(),
+                            ));
+                            let _ = tx.send(Update::Message(format!("Playlist «{name}» creada.")));
+                        }
+                        Command::AddToPlaylist(index) => {
+                            let id = selected_id.ok_or("Selecciona primero una pista")?;
+                            let playlist = playlists.get(index).ok_or("Playlist no encontrada")?;
+                            let name = playlist.name.clone();
+                            let library = library.as_ref().ok_or("Biblioteca no seleccionada")?;
+                            let added = library.add_track_to_playlist(playlist.id, id)?;
+                            playlists = library.list_playlists()?;
+                            visible =
+                                filter.matching_indices(&tracks, &query, &collection, &playlists);
+                            let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
+                            let _ = tx.send(Update::Message(if added {
+                                format!("Pista añadida a «{name}».")
+                            } else {
+                                format!("La pista ya está en «{name}».")
+                            }));
+                        }
+                        Command::Navigate(direction) => {
+                            engine.cancel_boundary_load()?;
+                            if visible.is_empty() {
+                                return Err("No hay pistas visibles".into());
+                            }
+                            let current = visible.iter().position(|&i| {
+                                Some(tracks[i].id)
+                                    == pending.as_ref().map(|load| load.track.id).or(selected_id)
+                            });
+                            let next = adjacent_track_index(current, visible.len(), direction);
+                            let track = &tracks[visible[next]];
+                            pending = Some(load_track(
+                                library.as_ref().ok_or("Biblioteca no seleccionada")?,
+                                &engine,
+                                track,
+                                true,
+                                false,
+                            )?);
+                        }
+                        Command::Play => {
+                            if let Some(load) = pending.as_mut().filter(|load| !load.boundary) {
+                                load.autoplay = true;
+                            } else {
+                                engine.play()?;
+                            }
+                        }
+                        Command::TogglePlayback => {
+                            let status = engine.status()?;
+                            if let Some(load) = pending.as_mut().filter(|load| !load.boundary) {
+                                load.autoplay = !load.autoplay;
+                            } else if status.playing {
+                                engine.pause()?;
+                            } else if status.loaded {
+                                engine.play()?;
+                            }
+                        }
+                        Command::SetOutput(selection) => {
+                            engine.set_output(selection.clone())?;
+                            let _ = tx.send(Update::OutputApplied(selection.clone()));
+                            if let Some(path) = settings::directory().map(|p| p.join("audio.json"))
+                            {
+                                if let Err(error) =
+                                    settings::write(&path, &output_preferences(&selection))
+                                {
+                                    let _ = tx.send(Update::Error(format!(
+                                        "Salida aplicada, pero no se pudo guardar: {error}"
+                                    )));
+                                }
+                            }
+                            let _ = tx.send(Update::Message("Salida de audio actualizada.".into()));
+                        }
+                        Command::TestOutput(selection) => {
+                            engine.test_output(selection)?;
+                            let _ = tx.send(Update::AudioMessage(
+                                "Prueba de salida L/R iniciada.".into(),
+                            ));
+                        }
+                        Command::Pause => {
+                            if let Some(load) = pending.as_mut() {
+                                load.autoplay = false;
+                            }
+                            if engine.status()?.loaded {
+                                engine.pause()?;
+                            }
+                        }
+                        Command::Stop => {
+                            if let Some(load) = pending.as_mut() {
+                                load.autoplay = false;
+                            }
+                            if engine.status()?.loaded {
+                                let status = engine.stop()?;
+                                let _ = tx.send(Update::ResetPlayhead);
+                                let _ = tx.send(Update::Status(status));
+                            }
+                        }
+                        Command::Volume(value) => {
+                            engine.set_volume(value)?;
+                        }
+                        Command::AdjustVolume(delta) => {
+                            engine.set_volume(
+                                (engine.status()?.volume_pct + delta).clamp(0.0, 100.0),
+                            )?;
+                        }
+                        Command::AdjustSpeed(delta) => {
+                            let speed = engine.status()?.speed_pct;
+                            engine.set_speed((speed + delta).clamp(50.0, 150.0))?;
+                        }
+                        Command::ToggleLoop => {
+                            let status = engine.status()?;
+                            let status = engine.set_loop_enabled(!status.loop_enabled)?;
+                            library
+                                .as_ref()
+                                .ok_or("Biblioteca no seleccionada")?
+                                .persist_practice(&status)?;
+                        }
+                        Command::TogglePitchLock => {
+                            let status = engine.status()?;
+                            engine.set_pitch_lock(!status.pitch_lock)?;
+                        }
+                        Command::LoopStart => {
+                            let s = engine.status()?;
+                            let status = engine.set_loop_snapped(s.position_ms, s.loop_end_ms)?;
+                            library
+                                .as_ref()
+                                .ok_or("Biblioteca no seleccionada")?
+                                .persist_practice(&status)?;
+                        }
+                        Command::LoopEnd => {
+                            let s = engine.status()?;
+                            let status = engine.set_loop_snapped(s.loop_start_ms, s.position_ms)?;
+                            library
+                                .as_ref()
+                                .ok_or("Biblioteca no seleccionada")?
+                                .persist_practice(&status)?;
+                        }
+                        Command::RandomNow => {
+                            engine.cancel_boundary_load()?;
+                            let track =
+                                random_candidate(&tracks, &visible, selected_id, &mut rand::rng())
+                                    .ok_or(
+                                        "Random necesita otra pista disponible en la vista actual",
+                                    )?;
+                            let was_playing = engine.status()?.playing;
+                            pending = Some(load_track(
+                                library.as_ref().ok_or("Biblioteca no seleccionada")?,
+                                &engine,
+                                track,
+                                was_playing,
+                                false,
+                            )?);
+                            if let Some(interval) = random_interval {
+                                random_remaining = interval;
+                            }
+                        }
+                        Command::ConfigureRandom(minutes) => {
+                            if let Some(value) = minutes {
+                                if !(1..=1440).contains(&value) {
+                                    return Err(
+                                        "El intervalo debe estar entre 1 y 1440 minutos".into()
+                                    );
+                                }
+                                if visible.iter().filter(|&&i| tracks[i].exists).count() < 2 {
+                                    return Err(
+                                        "Random necesita al menos dos pistas disponibles".into()
+                                    );
+                                }
+                                random_interval = Some(Duration::from_secs(value * 60));
+                                random_remaining = random_interval.unwrap();
+                            } else {
+                                random_interval = None;
+                                engine.cancel_boundary_load()?;
+                                if pending.as_ref().is_some_and(|load| load.boundary) {
+                                    pending = None;
+                                }
+                            }
+                            random_last_tick = Instant::now();
+                        }
+                        Command::Seek(position) => {
+                            let status = engine.status()?;
+                            let status = engine.seek(
+                                (status.duration_ms as f64
+                                    * (position.clamp(0.0, 1000.0) as f64 / 1000.0))
+                                    as u64,
+                            )?;
+                            let _ = tx.send(Update::ResetPlayhead);
+                            let _ = tx.send(Update::Status(status));
+                        }
+                        Command::SeekRelative(delta) => {
+                            let status = engine.status()?;
+                            let status = engine.seek(
+                                status
+                                    .position_ms
+                                    .saturating_add_signed(i64::from(delta))
+                                    .min(status.duration_ms),
+                            )?;
+                            let _ = tx.send(Update::ResetPlayhead);
+                            let _ = tx.send(Update::Status(status));
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    if !importing {
+                        let _ = tx.send(Update::ImportFinished(String::new()));
+                    }
+                    let _ = tx.send(Update::Error(error));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if let Ok(mut status) = engine.status() {
+            poll_timeout = poll_interval(status.playing, status.loading || pending.is_some());
+            let now = Instant::now();
+            let mut elapsed = now.saturating_duration_since(random_last_tick);
+            random_last_tick = now;
+            if let Some(load) = &pending {
+                if status.loaded
+                    && !status.loading
+                    && status.load_error.is_none()
+                    && status.path.as_deref() == Some(load.track.playback_path.as_str())
+                {
+                    let load = pending.take().unwrap();
+                    if let Some(interval) = random_interval {
+                        random_remaining = interval;
+                        elapsed = Duration::ZERO;
+                    }
+                    selected_id = Some(load.track.id);
+                    let _ = tx.send(Update::Loaded(
+                        load.track.id,
+                        load.track.title.clone(),
+                        status.generation,
+                        load.track.bpm,
+                    ));
+                    if let Some(library) = &library {
+                        let generation = status.generation;
+                        if load.track.audio_storage == "embedded" {
+                            let _ = tx.send(Update::CueState(
+                                generation,
+                                false,
+                                [Some(0), None, None, None],
+                            ));
+                        } else {
+                            let root = library.root.clone();
+                            let track_id = load.track.id;
+                            let editable = load.track.audio_storage == "extracted";
+                            let updates = tx.clone();
+                            std::thread::spawn(move || {
+                                match Library::open(&root)
+                                    .and_then(|lib| lib.get_serato_metadata(track_id))
+                                {
+                                    Ok(metadata) => {
+                                        let _ = updates.send(Update::CueState(
+                                            generation,
+                                            editable,
+                                            cue_state(&metadata),
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        let _ = updates.send(Update::Error(format!(
+                                            "No se pudieron leer los CUE: {error}"
+                                        )));
+                                    }
+                                }
+                            });
+                        }
+                        let _ = artwork.send(ArtworkRequest {
+                            generation: status.generation,
+                            root: library.root.clone(),
+                            cache: waveform_cache.clone(),
+                            track: load.track,
+                        });
+                    }
+                    if load.autoplay && !status.playing {
+                        match engine.play() {
+                            Ok(playing) => status = playing,
+                            Err(error) => {
+                                let _ = tx.send(Update::Error(error));
+                            }
+                        }
+                    }
+                } else if !status.loading
+                    && (status.load_error.is_some()
+                        || load.boundary && !status.playing && !status.boundary_pending)
+                {
+                    pending = None;
+                }
+            }
+            if status.playing && pending.is_none() {
+                random_remaining = random_remaining.saturating_sub(elapsed);
+            }
+            if let Some(interval) = random_interval {
+                if pending.is_none() && random_timing(&status, random_remaining, false).1 {
+                    if let Some(track) =
+                        random_candidate(&tracks, &visible, selected_id, &mut rand::rng())
+                    {
+                        if let Some(lib) = &library {
+                            match load_track(lib, &engine, track, false, true) {
+                                Ok(load) => pending = Some(load),
+                                Err(error) => {
+                                    let _ = tx.send(Update::Error(format!("Random: {error}")));
+                                }
+                            }
+                        }
+                    } else {
+                        random_interval = None;
+                        let _ = tx.send(Update::Error(
+                            "Random necesita otra pista disponible".into(),
+                        ));
+                    }
+                    if pending.is_none() {
+                        random_remaining = interval;
+                    }
+                }
+            }
+            let random_status = random_interval.map(|_| {
+                random_timing(
+                    &status,
+                    random_remaining,
+                    pending.as_ref().is_some_and(|load| load.boundary),
+                )
+                .0
+            });
+            if last_random_status != random_status {
+                last_random_status = random_status;
+                let _ = tx.send(Update::RandomStatus(
+                    random_status.is_some(),
+                    random_status
+                        .map(|s| format!("{}:{:02}", s / 60, s % 60))
+                        .unwrap_or_default(),
+                ));
+            }
+            if now.duration_since(last_status) >= FRAME_INTERVAL {
+                last_status = now;
+                if tx.send(Update::Status(status)).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn time(ms: u64) -> String {
+    format!("{}:{:02}", ms / 60_000, (ms / 1000) % 60)
+}
+
+fn ask_import_options() -> Option<(bool, bool)> {
+    fn ask(title: &str, description: &str) -> Option<bool> {
+        match rfd::MessageDialog::new()
+            .set_title(title)
+            .set_description(description)
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .show()
+        {
+            rfd::MessageDialogResult::Yes => Some(true),
+            rfd::MessageDialogResult::No => Some(false),
+            _ => None,
+        }
+    }
+
+    let extract = ask(
+        "Importar loopers: audio",
+        "¿Extraer los audios a la biblioteca?\n\nSi eliges No, se reproducirán desde el SWF o EXE original y ocuparán menos espacio. Los archivos de audio personalizados se copian a la biblioteca.",
+    )?;
+    let copy = ask(
+        "Importar loopers: fuente",
+        "¿Copiar también los archivos SWF o EXE a la biblioteca?\n\nSi eliges No, conserva los originales en su ubicación para poder reproducir los loopers sin extracción.",
+    )?;
+    Some((extract, copy))
+}
+
+fn show_settings(app: &AppWindow, settings: &impl ComponentHandle) {
+    use slint::winit_030::WinitWindowAccessor;
+
+    match settings.show() {
+        Ok(()) => {
+            settings.window().request_redraw();
+            settings
+                .window()
+                .with_winit_window(|window| window.focus_window());
+        }
+        Err(error) => app.set_message(format!("No se pudo abrir la ventana: {error}").into()),
+    }
+}
+
+fn adjacent_track_index(current: Option<usize>, len: usize, direction: i32) -> usize {
+    debug_assert!(len > 0);
+    match (current.filter(|&index| index < len), direction < 0) {
+        (Some(0) | None, true) => len - 1,
+        (Some(index), true) => index - 1,
+        (Some(index), false) => (index + 1) % len,
+        (None, false) => 0,
+    }
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    use slint::winit_030::{
+        winit::{
+            event::{ElementState, WindowEvent},
+            window::Theme,
+        },
+        WinitWindowAccessor, WinitWindowEventResult,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+    let app = AppWindow::new()?;
+    let weak = app.as_weak();
+    app.global::<MainFocus>().on_restore(move || {
+        if let Some(app) = weak.upgrade() {
+            app.invoke_focus_shortcuts();
+        }
+    });
+    let audio_window = AudioWindow::new()?;
+    let midi_window = MidiWindow::new()?;
+    let shortcuts_window = ShortcutsWindow::new()?;
+    let preferences_window = PreferencesWindow::new()?;
+    let bpm_window = BpmWindow::new()?;
+    for window in [
+        audio_window.window(),
+        midi_window.window(),
+        shortcuts_window.window(),
+        preferences_window.window(),
+        bpm_window.window(),
+    ] {
+        window.on_winit_window_event(|window, event| {
+            if matches!(event, WindowEvent::Focused(true)) {
+                window.with_winit_window(|native| native.set_theme(Some(Theme::Dark)));
+            }
+            WinitWindowEventResult::Propagate
+        });
+    }
+    midi_window.set_bindings(ModelRc::new(VecModel::from(
+        midi::ACTION_LABELS
+            .iter()
+            .map(|name| MidiRow {
+                name: (*name).into(),
+                binding: "Sin asignar".into(),
+            })
+            .collect::<Vec<_>>(),
+    )));
+    let weak = audio_window.as_weak();
+    let main = app.as_weak();
+    app.on_show_audio(move || {
+        if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
+            show_settings(&app, &window);
+            app.invoke_refresh_outputs();
+        }
+    });
+    let weak = midi_window.as_weak();
+    let main = app.as_weak();
+    app.on_show_midi(move || {
+        if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
+            show_settings(&app, &window);
+            app.invoke_refresh_midi();
+        }
+    });
+    let weak = shortcuts_window.as_weak();
+    let main = app.as_weak();
+    app.on_show_shortcuts(move || {
+        if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
+            show_settings(&app, &window);
+        }
+    });
+    let main = app.as_weak();
+    audio_window.on_refresh(move || {
+        if let Some(app) = main.upgrade() {
+            app.invoke_refresh_outputs();
+        }
+    });
+    let main = app.as_weak();
+    audio_window.on_apply(move |index, channel, rate, buffer| {
+        if let Some(app) = main.upgrade() {
+            app.invoke_apply_output(index, channel, rate, buffer);
+        }
+    });
+    let main = app.as_weak();
+    audio_window.on_test(move |index, channel, rate, buffer| {
+        if let Some(app) = main.upgrade() {
+            app.invoke_test_output(index, channel, rate, buffer);
+        }
+    });
+    let main = app.as_weak();
+    midi_window.on_refresh(move || {
+        if let Some(app) = main.upgrade() {
+            app.invoke_refresh_midi();
+        }
+    });
+    let main = app.as_weak();
+    midi_window.on_connect(move |index| {
+        if let Some(app) = main.upgrade() {
+            app.invoke_connect_midi(index);
+        }
+    });
+    let main = app.as_weak();
+    midi_window.on_disconnect(move || {
+        if let Some(app) = main.upgrade() {
+            app.invoke_disconnect_midi();
+        }
+    });
+    let main = app.as_weak();
+    midi_window.on_learn(move |index| {
+        if let Some(app) = main.upgrade() {
+            app.invoke_learn_midi(index);
+        }
+    });
+    let activity = Rc::new(Cell::new(Instant::now()));
+    let preferences_path = settings::directory().map(|directory| directory.join("display.json"));
+    let preferences = preferences_path
+        .as_ref()
+        .map(|path| {
+            settings::read(path).and_then(|value| {
+                value.map_or(Ok(settings::DisplayPreferences::default()), |value| {
+                    settings::DisplayPreferences::parse(&value)
+                })
+            })
+        })
+        .unwrap_or_else(|| Err("No se encuentra el directorio de preferencias".into()));
+    let preferences = match preferences {
+        Ok(preferences) => preferences,
+        Err(error) => {
+            app.set_message(
+                format!("Preferencias de pantalla: {error}. Se usan valores por defecto.").into(),
+            );
+            settings::DisplayPreferences::default()
+        }
+    };
+    app.set_cover_idle_seconds(preferences.idle_seconds as i32);
+    app.set_waveform_height(preferences.waveform_height as i32);
+    app.set_show_playlists(preferences.show_playlists);
+    let weak = preferences_window.as_weak();
+    let main = app.as_weak();
+    app.on_show_preferences(move || {
+        if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
+            window.set_idle_seconds(app.get_cover_idle_seconds().to_string().into());
+            let height = app.get_waveform_height();
+            window.set_waveform_hidden(height == 0);
+            window.set_show_playlists(app.get_show_playlists());
+            window.set_waveform_size(if height == 0 || (87..154).contains(&height) {
+                1
+            } else if height < 87 {
+                0
+            } else {
+                2
+            });
+            window.set_message("".into());
+            show_settings(&app, &window);
+        }
+    });
+    #[cfg(target_os = "macos")]
+    mac_preferences::register(&app);
+    let weak = preferences_window.as_weak();
+    let main = app.as_weak();
+    let preference_activity = activity.clone();
+    preferences_window.on_apply(move |idle, size, hidden, show_playlists| {
+        let result = (|| -> Result<settings::DisplayPreferences, String> {
+            let idle = idle
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "Introduce segundos válidos")?;
+            let height = if hidden {
+                0
+            } else {
+                match size {
+                    0 => 48,
+                    1 => 126,
+                    2 => 180,
+                    _ => return Err("Selecciona un tamaño de onda válido".into()),
+                }
+            };
+            let mut preferences = settings::DisplayPreferences::from_values(idle, height)?;
+            preferences.show_playlists = show_playlists;
+            let path = preferences_path
+                .as_ref()
+                .ok_or("No se encuentra el directorio de preferencias")?;
+            settings::write(path, &preferences.json())?;
+            Ok(preferences)
+        })();
+        if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
+            match result {
+                Ok(preferences) => {
+                    app.set_cover_idle_seconds(preferences.idle_seconds as i32);
+                    app.set_waveform_height(preferences.waveform_height as i32);
+                    app.set_show_playlists(preferences.show_playlists);
+                    if !preferences.show_playlists && app.get_collection_index() >= 0 {
+                        app.set_collection_index(-1);
+                        app.set_collection_key("".into());
+                        app.set_collection_label("Todas las pistas".into());
+                        app.invoke_show_playlist(-1);
+                    }
+                    app.set_idle_cover_visible(false);
+                    preference_activity.set(Instant::now());
+                    window.set_message("Preferencias guardadas.".into());
+                }
+                Err(error) => window.set_message(format!("Error: {error}").into()),
+            }
+        }
+    });
+    let focused = Rc::new(Cell::new(true));
+    let swallow_mouse_release = Rc::new(Cell::new(false));
+    let swallow_key_release = Rc::new(Cell::new(false));
+    let activity_event = activity.clone();
+    let focus_event = focused.clone();
+    let weak_event = app.as_weak();
+    #[cfg(target_os = "macos")]
+    let command_key = Cell::new(false);
+    app.window().on_winit_window_event(move |window, event| {
+        let Some(app) = weak_event.upgrade() else { return WinitWindowEventResult::Propagate };
+        #[cfg(target_os = "macos")]
+        if let WindowEvent::ModifiersChanged(modifiers) = event {
+            command_key.set(modifiers.state().super_key());
+        }
+        #[cfg(target_os = "macos")]
+        if let WindowEvent::KeyboardInput { event, .. } = event {
+            if command_key.get() && event.state == ElementState::Pressed && !event.repeat
+                && matches!(&event.logical_key, slint::winit_030::winit::keyboard::Key::Character(key) if key == ",")
+            {
+                app.invoke_show_preferences();
+                return WinitWindowEventResult::PreventDefault;
+            }
+        }
+        if let WindowEvent::Focused(value) = event {
+            if *value {
+                window.with_winit_window(|native| native.set_theme(Some(Theme::Dark)));
+            }
+            focus_event.set(*value);
+            activity_event.set(Instant::now());
+            if !value { app.set_idle_cover_visible(false); }
+        }
+        let active = matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } |
+            WindowEvent::MouseWheel { .. } | WindowEvent::KeyboardInput { .. } | WindowEvent::Touch(_));
+        if active {
+            activity_event.set(Instant::now());
+            let visible = app.get_idle_cover_visible();
+            if visible {
+                app.set_idle_cover_visible(false);
+                match event {
+                    WindowEvent::MouseInput { state: ElementState::Pressed, .. } => swallow_mouse_release.set(true),
+                    WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => swallow_key_release.set(true),
+                    _ => {}
+                }
+                return WinitWindowEventResult::PreventDefault;
+            }
+            if matches!(event, WindowEvent::MouseInput { state: ElementState::Released, .. }) && swallow_mouse_release.replace(false) {
+                return WinitWindowEventResult::PreventDefault;
+            }
+            if matches!(event, WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released) && swallow_key_release.replace(false) {
+                return WinitWindowEventResult::PreventDefault;
+            }
+        }
+        WinitWindowEventResult::Propagate
+    });
+    let (commands, rx) = mpsc::channel();
+    let bpm_target: Rc<RefCell<Option<(PathBuf, i64)>>> = Rc::new(RefCell::new(None));
+    let bpm_taps = Rc::new(RefCell::new(Vec::<std::time::Instant>::new()));
+    let bpm_weak = bpm_window.as_weak();
+    let main = app.as_weak();
+    let target = bpm_target.clone();
+    let taps = bpm_taps.clone();
+    let send = commands.clone();
+    app.on_adjust_track_bpm(move |key| {
+        let (Some(app), Some(window), Ok(id)) =
+            (main.upgrade(), bpm_weak.upgrade(), key.parse::<i64>())
+        else {
+            return;
+        };
+        let model = app.get_tracks();
+        let Some(row) = (0..model.row_count())
+            .filter_map(|index| model.row_data(index))
+            .find(|row| row.key == key)
+        else {
+            return;
+        };
+        let root = PathBuf::from(app.get_library_label().as_str());
+        *target.borrow_mut() = Some((root.clone(), id));
+        taps.borrow_mut().clear();
+        window.set_track_title(row.title);
+        window.set_bpm(if row.bpm == "—" { "".into() } else { row.bpm });
+        window.set_message("Analizando el loop…".into());
+        window.set_analyzing(true);
+        show_settings(&app, &window);
+        let _ = send.send(Command::AnalyzeBpm(root, id));
+    });
+    let weak = bpm_window.as_weak();
+    bpm_window.on_tap(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let now = std::time::Instant::now();
+        let mut taps = bpm_taps.borrow_mut();
+        let bpm = tap_tempo(&mut taps, now);
+        if let Some(bpm) = bpm {
+            window.set_bpm(format!("{bpm:.1}").into());
+            window.set_message("Tempo calculado. Pulsa Guardar para aplicarlo.".into());
+        } else if taps.len() >= 2 {
+            window.set_message("El tempo debe estar entre 20 y 300 BPM.".into());
+        } else {
+            window.set_message("Sigue pulsando al ritmo.".into());
+        }
+    });
+    let target = bpm_target.clone();
+    let weak = bpm_window.as_weak();
+    let send = commands.clone();
+    bpm_window.on_analyze(move || {
+        if let (Some((root, id)), Some(window)) = (target.borrow().clone(), weak.upgrade()) {
+            window.set_analyzing(true);
+            window.set_message("Analizando el loop…".into());
+            let _ = send.send(Command::AnalyzeBpm(root, id));
+        }
+    });
+    let weak = bpm_window.as_weak();
+    bpm_window.on_scale(move |factor| {
+        if let Some(window) = weak.upgrade() {
+            match window.get_bpm().trim().replace(',', ".").parse::<f64>() {
+                Ok(bpm) if bpm.is_finite() && (20.0..=300.0).contains(&(bpm * factor as f64)) => {
+                    window.set_bpm(format!("{:.1}", bpm * factor as f64).into());
+                }
+                _ => window.set_message("El resultado debe estar entre 20 y 300 BPM.".into()),
+            }
+        }
+    });
+    let target = bpm_target.clone();
+    let weak = bpm_window.as_weak();
+    let send = commands.clone();
+    bpm_window.on_save(move |value| {
+        if let (Some((root, id)), Some(window)) = (target.borrow().clone(), weak.upgrade()) {
+            match value.trim().replace(',', ".").parse::<f64>() {
+                Ok(bpm) if bpm.is_finite() && (20.0..=300.0).contains(&bpm) => {
+                    let _ = send.send(Command::SaveBpm(root, id, bpm));
+                    window.set_message("Guardando…".into());
+                }
+                _ => window.set_message("Introduce un BPM entre 20 y 300.".into()),
+            }
+        }
+    });
+    let (tx, updates) = mpsc::channel();
+    let output_updates = tx.clone();
+    let midi_updates = tx.clone();
+    let (midi_commands, midi_rx) = mpsc::channel();
+    let midi_send = midi_commands.clone();
+    midi_window.on_cancel_learn(move || {
+        let _ = midi_send.send(midi::MidiCommand::CancelLearn);
+    });
+    let midi_send = midi_commands.clone();
+    midi_window.window().on_close_requested(move || {
+        let _ = midi_send.send(midi::MidiCommand::CancelLearn);
+        slint::CloseRequestResponse::HideWindow
+    });
+    let midi_send = midi_commands.clone();
+    midi_window.on_import_map(move || {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Mapa MIDI", &["json"])
+            .pick_file()
+        {
+            let _ = midi_send.send(midi::MidiCommand::Import(path));
+        }
+    });
+    let midi_send = midi_commands.clone();
+    midi_window.on_export_map(move || {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Mapa MIDI", &["json"])
+            .set_file_name("olooper-midi-map.json")
+            .save_file()
+        {
+            let _ = midi_send.send(midi::MidiCommand::Export(path));
+        }
+    });
+    let midi_send = midi_commands.clone();
+    midi_window.on_clear(move |index| {
+        if let Ok(index) = usize::try_from(index) {
+            let _ = midi_send.send(midi::MidiCommand::Clear(index));
+        }
+    });
+    let midi_transport = commands.clone();
+    std::thread::spawn(move || midi::worker(midi_rx, midi_transport, midi_updates));
+    std::thread::spawn(move || worker(rx, tx));
+    if let Some(path) = settings::directory().map(|p| p.join("audio.json")) {
+        match settings::read(&path) {
+            Ok(Some(value)) => {
+                if let Some(selection) = parse_output_preferences(&value) {
+                    let _ = commands.send(Command::SetOutput(selection));
+                } else {
+                    let _ = output_updates.send(Update::Error(
+                        "Preferencias de audio inválidas; se usará la salida predeterminada."
+                            .into(),
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = output_updates.send(Update::Error(format!(
+                    "No se pudieron leer las preferencias de audio: {error}"
+                )));
+            }
+        }
+    }
+    let midi_ids = Rc::new(RefCell::new(Vec::<String>::new()));
+    let midi_output_ids = Rc::new(RefCell::new(Vec::<String>::new()));
+    let ids = midi_output_ids.clone();
+    let midi_send = midi_commands.clone();
+    midi_window.on_connect_output(move |index| {
+        if index == 0 {
+            let _ = midi_send.send(midi::MidiCommand::ConnectOutput(None));
+        } else if let Some(id) = usize::try_from(index - 1)
+            .ok()
+            .and_then(|i| ids.borrow().get(i).cloned())
+        {
+            let _ = midi_send.send(midi::MidiCommand::ConnectOutput(Some(id)));
+        }
+    });
+    let midi_send = midi_commands.clone();
+    app.on_refresh_midi(move || {
+        let _ = midi_send.send(midi::MidiCommand::Refresh);
+    });
+    let ids = midi_ids.clone();
+    let midi_send = midi_commands.clone();
+    app.on_connect_midi(move |index| {
+        if let Some(id) = usize::try_from(index)
+            .ok()
+            .and_then(|i| ids.borrow().get(i).cloned())
+        {
+            let _ = midi_send.send(midi::MidiCommand::Connect(id));
+        }
+    });
+    let midi_send = midi_commands.clone();
+    app.on_disconnect_midi(move || {
+        let _ = midi_send.send(midi::MidiCommand::Disconnect);
+    });
+    app.on_learn_midi(move |index| {
+        if let Ok(index) = usize::try_from(index) {
+            let _ = midi_commands.send(midi::MidiCommand::Learn(index));
+        }
+    });
+    let output_names = Rc::new(RefCell::new(Vec::<String>::new()));
+    let output_devices = Rc::new(RefCell::new(Vec::<player::AudioOutputDevice>::new()));
+    let active_output = Rc::new(RefCell::new(player::OutputSelection::default()));
+    let available = output_devices.clone();
+    let weak_audio = audio_window.as_weak();
+    audio_window.on_device_changed(move |index| {
+        let (pairs, rates, buffers) = audio_capabilities(&available.borrow(), index);
+        if let Some(window) = weak_audio.upgrade() {
+            let pair_index = if pairs.is_empty() { -1 } else { 0 };
+            let model = |items: Vec<String>| {
+                ModelRc::new(VecModel::from(
+                    items
+                        .into_iter()
+                        .map(SharedString::from)
+                        .collect::<Vec<_>>(),
+                ))
+            };
+            window.set_pairs(model(pairs));
+            window.set_rates(model(rates));
+            window.set_buffers(model(buffers));
+            window.set_pair_index(pair_index);
+            window.set_rate_index(0);
+            window.set_buffer_index(0);
+        }
+    });
+    app.on_refresh_outputs(move || {
+        let tx = output_updates.clone();
+        std::thread::spawn(move || match player::list_output_devices() {
+            Ok(devices) => {
+                let _ = tx.send(Update::OutputDevices(devices));
+            }
+            Err(error) => {
+                let _ = tx.send(Update::Error(error));
+            }
+        });
+    });
+    let names = output_names.clone();
+    let send = commands.clone();
+    let weak = app.as_weak();
+    let weak_audio = audio_window.as_weak();
+    app.on_apply_output(move |index, channel, rate, buffer| {
+        match output_selection(
+            &names.borrow(),
+            index,
+            channel.as_str(),
+            rate.as_str(),
+            buffer.as_str(),
+        ) {
+            Ok(selection) => {
+                let _ = send.send(Command::SetOutput(selection));
+            }
+            Err(error) => {
+                if let Some(window) = weak_audio.upgrade() {
+                    window.set_message(error.clone().into());
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.set_message(error.into());
+                }
+            }
+        }
+    });
+    let names = output_names.clone();
+    let send = commands.clone();
+    let weak = app.as_weak();
+    let weak_audio = audio_window.as_weak();
+    app.on_test_output(move |index, channel, rate, buffer| {
+        match output_selection(
+            &names.borrow(),
+            index,
+            channel.as_str(),
+            rate.as_str(),
+            buffer.as_str(),
+        ) {
+            Ok(selection) => {
+                let _ = send.send(Command::TestOutput(selection));
+            }
+            Err(error) => {
+                if let Some(window) = weak_audio.upgrade() {
+                    window.set_message(error.clone().into());
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.set_message(error.into());
+                }
+            }
+        }
+    });
+
+    let send = commands.clone();
+    app.on_choose_library(move || {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Selecciona una biblioteca de prueba")
+            .pick_folder()
+        {
+            let _ = send.send(Command::Open(path));
+        }
+    });
+    let send = commands.clone();
+    app.on_create_library(move || {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Selecciona una carpeta vacía para la biblioteca")
+            .pick_folder()
+        {
+            let answer = rfd::MessageDialog::new()
+                .set_title("Crear biblioteca")
+                .set_description(format!(
+                    "Se crearán archivos de biblioteca en:\n{}\n\n¿Continuar?",
+                    path.display()
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer == rfd::MessageDialogResult::Yes {
+                let _ = send.send(Command::Create(path));
+            }
+        }
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    let audio_weak = audio_window.as_weak();
+    let midi_weak = midi_window.as_weak();
+    app.on_import_files(move || {
+        if let Some(paths) = rfd::FileDialog::new()
+            .set_title("Importar loopers o audio")
+            .add_filter(
+                "Loopers y audio",
+                &[
+                    "swf", "exe", "wav", "mp3", "aif", "aiff", "m4a", "aac", "flac", "ogg",
+                ],
+            )
+            .pick_files()
+        {
+            let has_container = paths.iter().any(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("swf") || ext.eq_ignore_ascii_case("exe")
+                    })
+            });
+            let Some((extract, copy)) = (if has_container {
+                ask_import_options()
+            } else {
+                Some((false, false))
+            }) else {
+                return;
+            };
+            if let Some(app) = weak.upgrade() {
+                app.set_importing(true);
+                app.set_message("Preparando importación…".into());
+                let _ = send.send(Command::ImportConfigured(paths, extract, copy));
+            }
+        }
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_import_folder(move || {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Selecciona una carpeta de loopers")
+            .pick_folder()
+        {
+            let Some((extract, copy)) = ask_import_options() else {
+                return;
+            };
+            if let Some(app) = weak.upgrade() {
+                app.set_importing(true);
+                app.set_message("Buscando loopers en la carpeta…".into());
+                let _ = send.send(Command::ImportFolder(path, extract, copy));
+            }
+        }
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_import_tablist(move |url| {
+        if let Some(app) = weak.upgrade() {
+            if app.get_importing() || url.trim().is_empty() {
+                return;
+            }
+            app.set_importing(true);
+            app.set_message("Preparando importación de Tablist…".into());
+            let _ = send.send(Command::ImportTablist(url.trim().to_owned()));
+        }
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_import_random_tablist(move || {
+        if let Some(app) = weak.upgrade() {
+            if app.get_importing() || !app.get_library_open() {
+                return;
+            }
+            app.set_importing(true);
+            app.set_message("Buscando un looper aleatorio en Tablist…".into());
+            let _ = send.send(Command::ImportRandomTablist);
+        }
+    });
+    let send = commands.clone();
+    app.on_export_track(move |key| {
+        let Ok(id) = key.parse() else { return };
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Exportar audio a carpeta")
+            .pick_folder()
+        {
+            let _ = send.send(Command::ExportTrack(id, folder));
+        }
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_convert_track(move |key| {
+        let (Ok(id), Some(app)) = (key.parse(), weak.upgrade()) else { return };
+        if app.get_importing() {
+            return;
+        }
+        let confirmation = rfd::MessageDialog::new()
+            .set_title("Convertir WAV a MP3")
+            .set_description("Se convertirá a MP3 de 320 kbps. Tras verificar el MP3 se sustituirá el WAV administrado, conservando el archivo fuente original.")
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if confirmation == rfd::MessageDialogResult::Yes && send.send(Command::ConvertTrack(id)).is_ok() {
+            app.set_importing(true);
+            app.set_message("Convirtiendo WAV a MP3…".into());
+        }
+    });
+    let send = commands.clone();
+    app.on_set_cue(move |key, slot, position| {
+        if let Ok(id) = key.parse() {
+            let _ = send.send(Command::SetCue(id, i64::from(slot), position));
+        }
+    });
+    let send = commands.clone();
+    app.on_jump_cue(move |slot| {
+        let _ = send.send(Command::JumpCue(i64::from(slot)));
+    });
+    let send = commands.clone();
+    app.on_clear_cue(move |slot| {
+        let _ = send.send(Command::ClearCue(i64::from(slot)));
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_search_tablist(move |query, offset| {
+        if let Some(app) = weak.upgrade() {
+            if app.get_tablist_searching() {
+                return;
+            }
+            app.set_tablist_searching(true);
+            app.set_tablist_message("Buscando en Tablist…".into());
+            let _ = send.send(Command::SearchTablist(
+                query.trim().into(),
+                offset.max(0) as usize,
+            ));
+        }
+    });
+    let send = commands.clone();
+    app.on_select_track(move |key| {
+        if let Ok(id) = key.parse() {
+            let _ = send.send(Command::Load(id));
+        }
+    });
+    let search_timer = Timer::default();
+    let send = commands.clone();
+    app.on_search_tracks(move |text| {
+        let send = send.clone();
+        search_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(120),
+            move || {
+                let _ = send.send(Command::Search(text.to_string()));
+            },
+        );
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_show_playlist(move |index| {
+        if let Some(app) = weak.upgrade() {
+            app.set_keyboard_track(-1);
+        }
+        let _ = send.send(Command::Playlist(if index < 0 {
+            None
+        } else {
+            Some(index as usize)
+        }));
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_show_favorites(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_keyboard_track(-1);
+        }
+        let _ = send.send(Command::Favorites);
+    });
+    let send = commands.clone();
+    app.on_toggle_favorite(move |key| {
+        if let Ok(id) = key.parse() {
+            let _ = send.send(Command::ToggleFavorite(id));
+        }
+    });
+    let send = commands.clone();
+    app.on_move_playlist_track(move |key, direction| {
+        if let Ok(id) = key.parse() {
+            let _ = send.send(Command::MovePlaylistTrack(id, direction));
+        }
+    });
+    let send = commands.clone();
+    app.on_cancel_import(move || {
+        let _ = send.send(Command::CancelImport);
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_show_looper(move |key| {
+        if let Some(app) = weak.upgrade() {
+            app.set_keyboard_track(-1);
+        }
+        let _ = send.send(Command::Looper(key.to_string()));
+    });
+    let send = commands.clone();
+    app.on_delete_track(move |key| {
+        let Ok(id) = key.parse() else { return };
+        let choice = rfd::MessageDialog::new()
+            .set_title("Eliminar pista")
+            .set_description("¿Eliminar de la biblioteca también los archivos gestionados que ya no se utilicen?\n\nSí: eliminar archivos gestionados. No: conservar archivos. Cancelar: no hacer cambios.\nLos archivos originales externos nunca se borran.")
+            .set_buttons(rfd::MessageButtons::YesNoCancel).show();
+        let files = match choice { rfd::MessageDialogResult::Yes => true, rfd::MessageDialogResult::No => false, _ => return };
+        let _ = send.send(Command::DeleteTrack(id, files));
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_delete_looper(move |key| {
+        let Some(app) = weak.upgrade() else { return };
+        let loopers = app.get_loopers();
+        let downloaded = (0..loopers.row_count())
+            .filter_map(|index| loopers.row_data(index))
+            .find(|row| row.key == key)
+            .is_some_and(|row| row.downloaded);
+        if downloaded {
+            let choice = rfd::MessageDialog::new()
+                .set_title("Eliminar looper")
+                .set_description("¿Eliminar este looper y sus audios gestionados de la biblioteca? La carpeta se eliminará si queda vacía. Esta acción no se puede deshacer.\n\nLos archivos originales externos y cualquier contenido ajeno se conservan.")
+                .set_buttons(rfd::MessageButtons::YesNo).show();
+            if choice == rfd::MessageDialogResult::Yes {
+                let _ = send.send(Command::DeleteLooper(key.to_string(), true));
+            }
+            return;
+        }
+        let choice = rfd::MessageDialog::new()
+            .set_title("Eliminar looper")
+            .set_description("¿Eliminar de la biblioteca también los archivos gestionados que ya no se utilicen?\n\nSí: eliminar archivos gestionados. No: conservar archivos. Cancelar: no hacer cambios.\nLos archivos originales externos nunca se borran.")
+            .set_buttons(rfd::MessageButtons::YesNoCancel).show();
+        let files = match choice { rfd::MessageDialogResult::Yes => true, rfd::MessageDialogResult::No => false, _ => return };
+        let _ = send.send(Command::DeleteLooper(key.to_string(), files));
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_delete_playlist(move |index| {
+        if index < 0 {
+            return;
+        }
+        let choice = rfd::MessageDialog::new()
+            .set_title("Eliminar playlist")
+            .set_description("¿Eliminar esta playlist? Las pistas y archivos se conservarán.")
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if choice == rfd::MessageDialogResult::Yes {
+            if let Some(app) = weak.upgrade() {
+                app.set_collection_index(-1);
+                app.set_collection_key("".into());
+                app.set_collection_label("Todas las pistas".into());
+            }
+            let _ = send.send(Command::DeletePlaylist(index as usize));
+        }
+    });
+    let send = commands.clone();
+    app.on_create_playlist(move |name| {
+        let _ = send.send(Command::CreatePlaylist(name.to_string()));
+    });
+    let send = commands.clone();
+    app.on_add_to_playlist(move |index| {
+        let _ = send.send(Command::AddToPlaylist(index as usize));
+    });
+    let send = commands.clone();
+    app.on_navigate_track(move |direction| {
+        let _ = send.send(Command::Navigate(direction));
+    });
+    let weak = app.as_weak();
+    app.on_navigate_library(move |direction| {
+        let Some(app) = weak.upgrade() else { return };
+        let row = app.get_keyboard_track();
+        if row >= 0 {
+            match direction {
+                -2 => app.set_keyboard_track(-1),
+                -1 | 1 => {
+                    let count = app.get_tracks().row_count() as i32;
+                    if count > 0 {
+                        app.set_keyboard_track((row + direction).rem_euclid(count));
+                    }
+                }
+                2 => {
+                    if let Some(track) = app.get_tracks().row_data(row as usize) {
+                        if track.available {
+                            app.invoke_select_track(track.key);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if direction == 2 {
+            if app.get_tracks().row_count() > 0 {
+                app.set_keyboard_track(0);
+            }
+            return;
+        }
+        if direction != -1 && direction != 1 {
+            return;
+        }
+        let playlists = app.get_playlists();
+        let playlist_count = if app.get_show_playlists() {
+            playlists.row_count()
+        } else {
+            0
+        };
+        let loopers = app.get_loopers();
+        let current = match app.get_collection_index() {
+            -1 => 0,
+            -2 => 1,
+            -3 => (0..loopers.row_count())
+                .find(|&i| {
+                    loopers
+                        .row_data(i)
+                        .is_some_and(|l| l.key == app.get_collection_key())
+                })
+                .map(|i| 2 + playlist_count + i)
+                .unwrap_or(0),
+            n if n >= 0 => 2 + n as usize,
+            _ => 0,
+        };
+        let total = 2 + playlist_count + loopers.row_count();
+        let next = (current as i32 + direction).clamp(0, total as i32 - 1) as usize;
+        if next == 0 {
+            app.set_collection_index(-1);
+            app.set_collection_key("".into());
+            app.set_collection_label("Todas las pistas".into());
+            app.invoke_show_playlist(-1);
+        } else if next == 1 {
+            app.set_collection_index(-2);
+            app.set_collection_key("".into());
+            app.set_collection_label("Favoritas".into());
+            app.invoke_show_favorites();
+        } else if next < 2 + playlist_count {
+            let index = next - 2;
+            if let Some(name) = playlists.row_data(index) {
+                app.set_collection_index(index as i32);
+                app.set_collection_key("".into());
+                app.set_collection_label(name);
+                app.invoke_show_playlist(index as i32);
+            }
+        } else if let Some(looper) = loopers.row_data(next - 2 - playlist_count) {
+            app.set_collection_index(-3);
+            app.set_collection_key(looper.key.clone());
+            app.set_collection_label(looper.title);
+            app.invoke_show_looper(looper.key);
+        }
+    });
+    let send = commands.clone();
+    app.on_play_track(move || {
+        let _ = send.send(Command::Play);
+    });
+    let send = commands.clone();
+    app.on_pause_track(move || {
+        let _ = send.send(Command::Pause);
+    });
+    let send = commands.clone();
+    app.on_stop_track(move || {
+        let _ = send.send(Command::Stop);
+    });
+    let send = commands.clone();
+    app.on_volume_change(move |value| {
+        let _ = send.send(Command::Volume(value));
+    });
+    let send = commands.clone();
+    app.on_adjust_speed(move |delta| {
+        let _ = send.send(Command::AdjustSpeed(delta));
+    });
+    let send = commands.clone();
+    app.on_toggle_loop(move || {
+        let _ = send.send(Command::ToggleLoop);
+    });
+    let send = commands.clone();
+    app.on_toggle_pitch_lock(move || {
+        let _ = send.send(Command::TogglePitchLock);
+    });
+    let send = commands.clone();
+    app.on_mark_loop_start(move || {
+        let _ = send.send(Command::LoopStart);
+    });
+    let send = commands.clone();
+    app.on_mark_loop_end(move || {
+        let _ = send.send(Command::LoopEnd);
+    });
+    let send = commands.clone();
+    app.on_random_now(move || {
+        let _ = send.send(Command::RandomNow);
+    });
+    let send = commands.clone();
+    app.on_configure_random(move |minutes| {
+        let _ = send.send(Command::ConfigureRandom(if minutes == 0 {
+            None
+        } else {
+            Some(minutes as u64)
+        }));
+    });
+    let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_configure_custom_random(move |text| match text.parse::<u64>() {
+        Ok(minutes) if (1..=1440).contains(&minutes) => {
+            let _ = send.send(Command::ConfigureRandom(Some(minutes)));
+        }
+        _ => {
+            if let Some(app) = weak.upgrade() {
+                app.set_message("El intervalo debe ser un número de 1 a 1440 minutos.".into());
+            }
+        }
+    });
+    let send = commands.clone();
+    app.on_seek_track(move |position| {
+        let _ = send.send(Command::Seek(position));
+    });
+
+    app.on_seek_relative(move |delta| {
+        let _ = commands.send(Command::SeekRelative(delta));
+    });
+
+    let practice_elapsed = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+    let practice_last = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
+    let reset_elapsed = practice_elapsed.clone();
+    let reset_last = practice_last.clone();
+    let reset_weak = app.as_weak();
+    app.on_reset_practice(move || {
+        reset_elapsed.set(Duration::ZERO);
+        reset_last.set(Instant::now());
+        if let Some(app) = reset_weak.upgrade() {
+            app.set_practice_time("00:00".into());
+        }
+    });
+
+    let weak = app.as_weak();
+    let timer = std::rc::Rc::new(Timer::default());
+    let timer_weak = std::rc::Rc::downgrade(&timer);
+    let mut generation = None;
+    let mut playhead = playhead::Playhead::default();
+    let mut shown_clock = None;
+    let mut shown_practice_seconds = 0;
+    let mut shown_error = None;
+    let mut looper_generation = 0;
+    let mut tablist_source_paths: Vec<String> = Vec::new();
+    let bpm_weak = bpm_window.as_weak();
+    timer.start(TimerMode::Repeated, FRAME_INTERVAL, move || {
+        let Some(app) = weak.upgrade() else { return };
+        #[cfg(target_os = "macos")]
+        mac_preferences::install();
+        let now = Instant::now();
+        let previous = practice_last.replace(now);
+        if app.get_playing() {
+            practice_elapsed.set(practice_elapsed.get() + now.saturating_duration_since(previous));
+        }
+        let seconds = practice_elapsed.get().as_secs();
+        if seconds != shown_practice_seconds {
+            shown_practice_seconds = seconds;
+            app.set_practice_time(format!("{:02}:{:02}", seconds / 60, seconds % 60).into());
+        }
+        let eligible = focused.get()
+            && app.get_playing()
+            && app.get_loaded()
+            && !app.get_tablist_open()
+            && !app.get_audio_open()
+            && !app.get_midi_open()
+            && !app.get_importing()
+            && app.get_cover_image().size().width > 0;
+        if !eligible {
+            activity.set(now);
+            if app.get_idle_cover_visible() {
+                app.set_idle_cover_visible(false);
+            }
+        } else if !app.get_idle_cover_visible()
+            && app.get_cover_idle_seconds() > 0
+            && now.saturating_duration_since(activity.get())
+                >= Duration::from_secs(app.get_cover_idle_seconds() as u64)
+        {
+            app.set_idle_cover_visible(true);
+        }
+        let mut latest_status = None;
+        for update in updates.try_iter().take(64) {
+            match update {
+                Update::Library(path, tracks) => {
+                    *bpm_target.borrow_mut() = None;
+                    if let Some(window) = bpm_weak.upgrade() {
+                        let _ = window.hide();
+                    }
+                    playhead = Default::default();
+                    generation = None;
+                    latest_status = None;
+                    app.set_library_label(path.into());
+                    app.set_library_open(true);
+                    app.set_track_count(tracks.len() as i32);
+                    app.set_tracks(ModelRc::new(VecModel::from(tracks)));
+                    app.set_current_track("Selecciona una pista".into());
+                    app.set_wave_image(slint::Image::default());
+                    app.set_cover_image(slint::Image::default());
+                    app.set_cue_markers(ModelRc::default());
+                    app.set_active_key("".into());
+                    app.set_collection_index(-1);
+                    app.set_collection_key("".into());
+                    app.set_collection_label("Todas las pistas".into());
+                    app.set_message("Biblioteca abierta. Selecciona una pista.".into());
+                }
+                Update::Tracks(tracks) => {
+                    app.set_track_count(tracks.len() as i32);
+                    app.set_tracks(ModelRc::new(VecModel::from(tracks)));
+                }
+                Update::TrackChanged(index, track) => {
+                    let model = app.get_tracks();
+                    if model
+                        .row_data(index)
+                        .is_some_and(|row| row.key == track.key)
+                    {
+                        model.set_row_data(index, track);
+                    }
+                }
+                Update::Playlists(lists) => {
+                    app.set_playlists(ModelRc::new(VecModel::from(
+                        lists
+                            .into_iter()
+                            .map(SharedString::from)
+                            .collect::<Vec<_>>(),
+                    )));
+                }
+                Update::Loopers(epoch, groups) => {
+                    looper_generation = epoch;
+                    app.set_loopers(ModelRc::new(VecModel::from(
+                        groups
+                            .into_iter()
+                            .map(|group| LooperRow {
+                                key: group.key.into(),
+                                title: group.title.into(),
+                                count: group.count,
+                                downloaded: group.downloaded,
+                                cover: Default::default(),
+                            })
+                            .collect::<Vec<_>>(),
+                    )));
+                }
+                Update::LooperCover(epoch, index, pixels) if epoch == looper_generation => {
+                    let model = app.get_loopers();
+                    if let Some(mut row) = model.row_data(index) {
+                        row.cover =
+                            slint::Image::from_rgb8(slint::SharedPixelBuffer::clone_from_slice(
+                                pixels.as_raw(),
+                                pixels.width(),
+                                pixels.height(),
+                            ));
+                        model.set_row_data(index, row);
+                    }
+                }
+                Update::LooperCover(..) => {}
+                Update::OutputDevices(devices) => {
+                    *output_devices.borrow_mut() = devices.clone();
+                    let mut names = output_names.borrow_mut();
+                    names.clear();
+                    names.push(String::new());
+                    let mut labels = vec![SharedString::from("Predeterminada del sistema")];
+                    for device in devices {
+                        labels
+                            .push(format!("{} ({} canales)", device.name, device.channels).into());
+                        names.push(device.name);
+                    }
+                    let model = ModelRc::new(VecModel::from(labels));
+                    app.set_output_devices(model.clone());
+                    if let Some(window) = audio_weak.upgrade() {
+                        window.set_devices(model);
+                        show_output_selection(
+                            &window,
+                            &output_devices.borrow(),
+                            &active_output.borrow(),
+                        );
+                    }
+                }
+                Update::OutputApplied(selection) => {
+                    *active_output.borrow_mut() = selection.clone();
+                    if let Some(window) = audio_weak.upgrade() {
+                        show_output_selection(&window, &output_devices.borrow(), &selection);
+                        window.set_message("Salida de audio actualizada.".into());
+                    }
+                }
+                Update::AudioMessage(message) => {
+                    if let Some(window) = audio_weak.upgrade() {
+                        window.set_message(message.as_str().into());
+                    }
+                    app.set_message(message.into());
+                }
+                Update::MidiNavigation(direction) => {
+                    if app.get_library_open() && !app.get_tablist_open() {
+                        app.invoke_navigate_library(direction);
+                    }
+                }
+                Update::MidiInputs(inputs) => {
+                    let mut ids = midi_ids.borrow_mut();
+                    ids.clear();
+                    let labels = inputs
+                        .into_iter()
+                        .map(|input| {
+                            ids.push(input.id);
+                            SharedString::from(input.name)
+                        })
+                        .collect::<Vec<_>>();
+                    let model = ModelRc::new(VecModel::from(labels));
+                    app.set_midi_inputs(model.clone());
+                    if let Some(window) = midi_weak.upgrade() {
+                        window.set_inputs(model);
+                    }
+                }
+                Update::MidiOutputs(outputs) => {
+                    let mut ids = midi_output_ids.borrow_mut();
+                    ids.clear();
+                    let mut labels = vec![SharedString::from("Sin salida")];
+                    for output in outputs {
+                        ids.push(output.id);
+                        labels.push(output.name.into());
+                    }
+                    if let Some(window) = midi_weak.upgrade() {
+                        window.set_outputs(ModelRc::new(VecModel::from(labels)));
+                    }
+                }
+                Update::MidiBindings(bindings) => {
+                    if let Some(window) = midi_weak.upgrade() {
+                        let rows = midi::ACTION_LABELS
+                            .iter()
+                            .zip(bindings)
+                            .map(|(name, binding)| MidiRow {
+                                name: (*name).into(),
+                                binding: binding.into(),
+                            })
+                            .collect::<Vec<_>>();
+                        window.set_bindings(ModelRc::new(VecModel::from(rows)));
+                    }
+                }
+                Update::MidiConnected(name) => {
+                    if let Some(window) = midi_weak.upgrade() {
+                        window.set_connected_input(name.into());
+                    }
+                }
+                Update::MidiLearning(index) => {
+                    if let Some(window) = midi_weak.upgrade() {
+                        window.set_learning(index.map_or(-1, |index| index as i32));
+                    }
+                }
+                Update::MidiMessage(message) => {
+                    if let Some(window) = midi_weak.upgrade() {
+                        window.set_message(message.clone().into());
+                    }
+                    app.set_midi_message(message.into());
+                }
+                Update::Loaded(id, title, loaded_generation, bpm) => {
+                    playhead = Default::default();
+                    latest_status = None;
+                    generation = Some(loaded_generation);
+                    app.set_cue_editable(false);
+                    app.set_cue_ready(false);
+                    app.set_cue_markers(ModelRc::default());
+                    app.set_current_track(title.into());
+                    app.set_track_bpm(
+                        bpm.filter(|value| value.is_finite() && *value > 0.0)
+                            .unwrap_or(0.0) as f32,
+                    );
+                    app.set_active_key(id.to_string().into());
+                    let model = app.get_tracks();
+                    let key = id.to_string();
+                    let index = (0..model.row_count()).find(|&index| {
+                        model
+                            .row_data(index)
+                            .is_some_and(|track| track.key.as_str() == key)
+                    });
+                    app.set_reveal_index(index.map_or(-1, |index| index as i32));
+                    app.set_wave_image(slint::Image::default());
+                    app.set_cover_image(slint::Image::default());
+                    app.set_message("".into());
+                }
+                Update::CueState(cue_generation, editable, cues)
+                    if generation == Some(cue_generation) =>
+                {
+                    app.set_cue_editable(editable);
+                    app.set_cue_ready(true);
+                    app.set_cue_2_set(cues[1].is_some());
+                    app.set_cue_3_set(cues[2].is_some());
+                    app.set_cue_4_set(cues[3].is_some());
+                    app.set_cue_markers(ModelRc::new(VecModel::from(
+                        cues.into_iter()
+                            .enumerate()
+                            .filter_map(|(slot, ms)| {
+                                ms.map(|ms| CueMarker {
+                                    slot: (slot + 1) as i32,
+                                    position_ms: ms as f32,
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                    )));
+                }
+                Update::CueState(..) => {}
+                Update::Artwork(loaded_generation, wave, cover)
+                    if generation == Some(loaded_generation) =>
+                {
+                    app.set_wave_image(wave.map(slint::Image::from_rgba8).unwrap_or_default());
+                    app.set_cover_image(
+                        cover
+                            .map(|pixels| {
+                                slint::Image::from_rgb8(slint::SharedPixelBuffer::clone_from_slice(
+                                    pixels.as_raw(),
+                                    pixels.width(),
+                                    pixels.height(),
+                                ))
+                            })
+                            .unwrap_or_default(),
+                    );
+                }
+                Update::Artwork(..) => {}
+                Update::Status(status) => latest_status = Some(status),
+                Update::ResetPlayhead => {
+                    playhead = Default::default();
+                    latest_status = None;
+                }
+                Update::Message(message) => {
+                    if let Some(window) = audio_weak.upgrade() {
+                        window.set_message(message.clone().into());
+                    }
+                    app.set_message(message.into());
+                }
+                Update::ImportCancelable(enabled) => app.set_import_cancelable(enabled),
+                Update::ImportFinished(message) => {
+                    app.set_importing(false);
+                    if !message.is_empty() {
+                        if app.get_tablist_open() {
+                            app.set_tablist_message(message.as_str().into());
+                        }
+                        app.set_message(message.into());
+                    }
+                }
+                Update::TablistSources(sources) => {
+                    tablist_source_paths = sources;
+                    let model = app.get_tablist_rows();
+                    let mut rows: Vec<_> = (0..model.row_count())
+                        .filter_map(|index| model.row_data(index))
+                        .collect();
+                    mark_downloaded(&mut rows, &tablist_source_paths);
+                    app.set_tablist_rows(ModelRc::new(VecModel::from(rows)));
+                }
+                Update::TablistResults(query, offset, total, mut rows) => {
+                    mark_downloaded(&mut rows, &tablist_source_paths);
+                    app.set_tablist_searching(false);
+                    app.set_tablist_query(query.into());
+                    app.set_tablist_offset(offset as i32);
+                    app.set_tablist_total(total.min(i32::MAX as usize) as i32);
+                    app.set_tablist_message(if rows.is_empty() {
+                        "Sin resultados".into()
+                    } else {
+                        format!(
+                            "{}–{} de aproximadamente {total}",
+                            offset + 1,
+                            offset + rows.len()
+                        )
+                        .into()
+                    });
+                    app.set_tablist_rows(ModelRc::new(VecModel::from(rows)));
+                }
+                Update::TablistSearchError(error) => {
+                    app.set_tablist_searching(false);
+                    app.set_tablist_message(error.into());
+                }
+                Update::BpmSuggestion(root, id, result) => {
+                    if bpm_target.borrow().as_ref() == Some(&(root, id)) {
+                        if let Some(window) = bpm_weak.upgrade() {
+                            window.set_analyzing(false);
+                            match result {
+                                Ok(Some(bpm)) => {
+                                    window.set_bpm(format!("{bpm:.1}").into());
+                                    window.set_message(
+                                        "Sugerencia calculada; revísala antes de guardar.".into(),
+                                    );
+                                }
+                                Ok(None) => window.set_message(
+                                    "No se pudo estimar el BPM; introdúcelo manualmente.".into(),
+                                ),
+                                Err(error) => window.set_message(format!("Error: {error}").into()),
+                            }
+                        }
+                    }
+                }
+                Update::BpmSaved(root, id, bpm) => {
+                    if bpm_target.borrow().as_ref() == Some(&(root, id)) {
+                        if let Some(window) = bpm_weak.upgrade() {
+                            window.set_message("BPM guardado.".into());
+                        }
+                    }
+                    if app.get_active_key().as_str() == id.to_string() {
+                        app.set_track_bpm(bpm as f32);
+                    }
+                }
+                Update::RandomStatus(enabled, remaining) => {
+                    app.set_random_enabled(enabled);
+                    app.set_random_remaining(remaining.into());
+                }
+                Update::Error(error) => {
+                    let message = format!("Error: {error}");
+                    if let Some(window) = bpm_weak.upgrade() {
+                        window.set_analyzing(false);
+                        window.set_message(message.clone().into());
+                    }
+                    if let Some(window) = audio_weak.upgrade() {
+                        window.set_message(message.clone().into());
+                    }
+                    app.set_message(message.into());
+                }
+            }
+        }
+        if let Some(status) = &latest_status {
+            if let Some(window) = audio_weak.upgrade() {
+                window.set_left_level(status.output_left_level_pct);
+                window.set_right_level(status.output_right_level_pct);
+                let config = if status.output_error.is_some() {
+                    "Salida de audio no disponible.".to_string()
+                } else {
+                    match status.output_sample_rate {
+                        Some(rate) => format!(
+                            "En uso: {rate} Hz · Búfer: {}",
+                            status.output_buffer_frames.map_or_else(
+                                || "sistema (tamaño desconocido)".to_string(),
+                                |n| format!("{n} frames solicitados"),
+                            )
+                        ),
+                        None => "Salida de audio aún no iniciada.".to_string(),
+                    }
+                };
+                if window.get_current_config().as_str() != config {
+                    window.set_current_config(config.into());
+                }
+            }
+            app.set_loaded(status.loaded && !status.loading);
+            app.set_playing(status.playing);
+            app.set_loop_enabled(status.loop_enabled);
+            app.set_pitch_lock(status.pitch_lock);
+            app.set_speed(status.speed_pct);
+            app.set_volume(status.volume_pct);
+            app.set_loop_start(if status.total_frames > 0 {
+                1000.0 * status.loop_start_frame as f32 / status.total_frames as f32
+            } else {
+                0.0
+            });
+            app.set_loop_end(if status.total_frames > 0 {
+                1000.0 * status.loop_end_frame as f32 / status.total_frames as f32
+            } else {
+                1000.0
+            });
+            let clock = (status.position_ms / 1000, status.duration_ms / 1000);
+            let duration = status.duration_ms as f32;
+            if app.get_track_duration_ms() != duration {
+                app.set_track_duration_ms(duration);
+            }
+            if shown_clock != Some(clock) {
+                shown_clock = Some(clock);
+                app.set_clock(
+                    format!(
+                        "{} / {}",
+                        time(status.position_ms),
+                        time(status.duration_ms)
+                    )
+                    .into(),
+                );
+            }
+            let error = status.load_error.as_ref().or(status.output_error.as_ref());
+            if shown_error.as_ref() != error {
+                shown_error = error.cloned();
+                if let Some(error) = error {
+                    app.set_message(error.as_str().into());
+                }
+            }
+        }
+        let position = playhead.update(now, latest_status);
+        if app.get_position() != position {
+            app.set_position(position);
+        }
+        if let Some(timer) = timer_weak.upgrade() {
+            let interval = ui_poll_interval(app.get_playing(), app.get_audio_open());
+            if timer.interval() != interval {
+                timer.set_interval(interval);
+            }
+        }
+    });
+    let result = app.run();
+    drop(timer);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn empty_waveform_does_not_panic() {
+        let pixels = super::waveform_pixels(&[]);
+        assert_eq!(pixels.width(), 0);
+        assert!(pixels.as_slice().is_empty());
+    }
+    use super::*;
+    use slint::platform::{
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+        Platform, PointerEventButton, WindowAdapter, WindowEvent,
+    };
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    #[test]
+    fn tap_tempo_averages_beats_and_resets_after_a_pause() {
+        let start = Instant::now();
+        let mut taps = Vec::new();
+        assert_eq!(tap_tempo(&mut taps, start), None);
+        assert_eq!(
+            tap_tempo(&mut taps, start + Duration::from_millis(500)),
+            Some(120.0)
+        );
+        assert_eq!(
+            tap_tempo(&mut taps, start + Duration::from_millis(1000)),
+            Some(120.0)
+        );
+        assert_eq!(tap_tempo(&mut taps, start + Duration::from_secs(5)), None);
+        assert_eq!(taps.len(), 1);
+        assert_eq!(
+            tap_tempo(&mut taps, start + Duration::from_millis(5050)),
+            None
+        );
+    }
+
+    #[test]
+    fn navigation_wraps_and_tablist_requires_all_tracks() {
+        assert_eq!(adjacent_track_index(Some(0), 3, -1), 2);
+        assert_eq!(adjacent_track_index(Some(2), 3, 1), 0);
+        assert_eq!(adjacent_track_index(None, 1, -1), 0);
+        let mut rows = vec![TablistRow {
+            path: "looper/test".into(),
+            loops: "2".into(),
+            ..Default::default()
+        }];
+        let source = "https://tablist.net/looper/test".to_string();
+        mark_downloaded(&mut rows, std::slice::from_ref(&source));
+        assert!(!rows[0].downloaded);
+        mark_downloaded(&mut rows, &[source.clone(), source]);
+        assert!(rows[0].downloaded);
+    }
+
+    #[test]
+    fn background_panic_reports_error_and_releases_import_context() {
+        let id = "slint-test-background-panic";
+        let result = guard_background("La importación", || {
+            import_jobs::with_import_context(id, || panic!("simulated failure"))
+        });
+        assert!(result.unwrap_err().contains("puedes intentarlo de nuevo"));
+        assert!(import_jobs::with_import_context(id, || ()).is_ok());
+        assert_eq!(guard_background("Prueba", || 42).unwrap(), 42);
+    }
+
+    #[test]
+    fn polling_backs_off_only_when_transport_is_idle() {
+        assert_eq!(poll_interval(false, false), IDLE_INTERVAL);
+        assert_eq!(poll_interval(true, false), FRAME_INTERVAL);
+        assert_eq!(poll_interval(false, true), FRAME_INTERVAL);
+        assert_eq!(ui_poll_interval(false, false), UI_IDLE_INTERVAL);
+        assert_eq!(ui_poll_interval(true, false), FRAME_INTERVAL);
+        assert_eq!(ui_poll_interval(false, true), FRAME_INTERVAL);
+    }
+
+    #[test]
+    fn output_selection_checks_fields_and_keeps_device_defaults() {
+        let names = vec![String::new(), "Interfaz".into()];
+        let selected = output_selection(&names, 1, "3", "48000", "256").unwrap();
+        assert_eq!(selected.device_name.as_deref(), Some("Interfaz"));
+        assert_eq!(selected.first_channel, 2);
+        assert_eq!(selected.sample_rate, Some(48_000));
+        assert_eq!(selected.buffer_frames, Some(256));
+        assert_eq!(
+            parse_output_preferences(&output_preferences(&selected)),
+            Some(selected)
+        );
+        assert!(parse_output_preferences(&serde_json::json!({"first_channel": 1})).is_none());
+        assert_eq!(
+            output_selection(&names, 0, "1", "", "").unwrap(),
+            player::OutputSelection::default()
+        );
+        assert!(output_selection(&names, 1, "2", "", "").is_err());
+        assert!(output_selection(&names, 1, "1", "-1", "").is_err());
+        assert_eq!(
+            output_selection(&names, 0, "1", "0", "0").unwrap(),
+            player::OutputSelection::default()
+        );
+        assert_eq!(
+            output_selection(&names, 0, "1", "Sistema", "Sistema").unwrap(),
+            player::OutputSelection::default()
+        );
+        assert!(output_selection(&names, -1, "1", "", "").is_err());
+    }
+
+    #[test]
+    fn audio_options_only_show_supported_pairs_rates_and_buffers() {
+        let devices = vec![player::AudioOutputDevice {
+            id: "x".into(),
+            name: "x".into(),
+            channels: 6,
+            sample_rates: vec![44_100, 48_000],
+            buffer_size_min: Some(128),
+            buffer_size_max: Some(512),
+            is_default: true,
+        }];
+        assert_eq!(
+            audio_capabilities(&devices, 0),
+            (
+                vec!["1", "3", "5"].into_iter().map(String::from).collect(),
+                vec!["Sistema", "44100", "48000"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                vec!["Sistema", "128", "256", "512"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            )
+        );
+        assert!(audio_capabilities(&devices, 2).0.is_empty());
+    }
+
+    #[test]
+    fn random_uses_nearest_loop_ending_like_original() {
+        let mut status = olooper_core::player_status::PlayerStatus::empty();
+        status.loaded = true;
+        status.playing = true;
+        status.loop_end_ms = 59_000;
+        let desired = Duration::from_secs(120);
+        assert_eq!(
+            nearest_loop_end(&status, desired).unwrap().0,
+            Duration::from_secs(118)
+        );
+        status.loop_end_ms = 41_000;
+        assert_eq!(
+            nearest_loop_end(&status, desired).unwrap().0,
+            Duration::from_secs(123)
+        );
+        status.loop_end_ms = 80_000;
+        assert_eq!(
+            nearest_loop_end(&status, desired).unwrap().0,
+            Duration::from_secs(80)
+        );
+        status.loop_end_ms = 40_000;
+        status.position_ms = 10_000;
+        status.loop_enabled = false;
+        assert_eq!(
+            nearest_loop_end(&status, desired).unwrap().0,
+            Duration::from_secs(30)
+        );
+        status.loop_enabled = true;
+        status.position_ms = 0;
+        status.speed_pct = 200.0;
+        assert_eq!(
+            nearest_loop_end(&status, desired).unwrap().0,
+            Duration::from_secs(120)
+        );
+        status.pitch_lock = true;
+        assert_eq!(
+            nearest_loop_end(&status, desired).unwrap().0,
+            Duration::from_secs(120)
+        );
+        status.playing = false;
+        assert_eq!(random_timing(&status, desired, false), (120, false));
+    }
+
+    #[test]
+    fn random_countdown_shows_the_scheduled_boundary_and_keeps_counting_after_preload() {
+        let mut status = olooper_core::player_status::PlayerStatus::empty();
+        let two_minutes = Duration::from_secs(120);
+        assert_eq!(random_timing(&status, two_minutes, false), (120, false));
+        status.loaded = true;
+        status.playing = true;
+        status.loop_end_ms = 59_000;
+        assert_eq!(random_timing(&status, two_minutes, false), (118, false));
+        status.loop_end_ms = 41_000;
+        assert_eq!(random_timing(&status, two_minutes, false), (123, false));
+        status.position_ms = 39_500;
+        status.playing = false;
+        assert_eq!(random_timing(&status, Duration::ZERO, false), (2, false));
+        status.playing = true;
+        status.position_ms = 40_500;
+        let nominal = Duration::from_secs(3);
+        assert_eq!(random_timing(&status, nominal, false), (1, true));
+        status.position_ms = 40_950;
+        assert_eq!(random_timing(&status, nominal, true), (1, false));
+        // If decoding misses an endpoint, the engine waits for the next one.
+        status.position_ms = 1_000;
+        assert_eq!(random_timing(&status, nominal, true), (40, false));
+    }
+
+    #[test]
+    #[ignore = "requires network and OLOOPER_TABLIST_TEST_HELPER"]
+    fn tablist_import_works_while_library_is_open_in_this_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Library::open(dir.path()).unwrap();
+        let (tx, _) = mpsc::channel();
+        let summary = import_tablist(
+            dir.path(),
+            "https://tablist.net/looper/l-hundo-skratch-sesh-beats-3",
+            &tx,
+            "slint-network-test",
+        )
+        .unwrap();
+        assert!(!summary.contains(" — "), "{summary}");
+        assert!(!owner.list_tracks().unwrap().is_empty(), "{summary}");
+    }
+
+    #[test]
+    fn settings_windows_draw_their_content() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let windows = Rc::new(RefCell::new(Vec::new()));
+                struct SharedPlatform(Rc<RefCell<Vec<Rc<MinimalSoftwareWindow>>>>);
+                impl Platform for SharedPlatform {
+                    fn create_window_adapter(
+                        &self,
+                    ) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+                        self.0.borrow_mut().push(window.clone());
+                        Ok(window)
+                    }
+                }
+                assert!(
+                    slint::platform::set_platform(Box::new(SharedPlatform(windows.clone())))
+                        .is_ok()
+                );
+                let audio = AudioWindow::new().unwrap();
+                let midi = MidiWindow::new().unwrap();
+                let shortcuts = ShortcutsWindow::new().unwrap();
+                let preferences = PreferencesWindow::new().unwrap();
+                let bpm = BpmWindow::new().unwrap();
+                audio.show().unwrap();
+                midi.show().unwrap();
+                shortcuts.show().unwrap();
+                preferences.show().unwrap();
+                bpm.show().unwrap();
+                assert_eq!(windows.borrow().len(), 5);
+                for (window, (name, width, height)) in windows.borrow().iter().zip([
+                    ("Audio", 560, 460),
+                    ("MIDI", 600, 680),
+                    ("Atajos", 470, 310),
+                    ("Preferencias", 560, 420),
+                    ("BPM", 440, 270),
+                ]) {
+                    window.set_size(slint::PhysicalSize::new(width, height));
+                    let mut pixels =
+                        slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width, height);
+                    assert!(window.draw_if_needed(|renderer| {
+                        renderer.render(pixels.make_mut_slice(), width as usize);
+                    }));
+                    let heading = &pixels.as_slice()[10 * width as usize..60 * width as usize];
+                    assert!(
+                        heading.iter().filter(|pixel| pixel.r > 150).count() > 25,
+                        "{name}: no se dibujó la cabecera"
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn library_draws_track_titles_and_dispatches_the_play_icon() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                struct TestPlatform(Rc<MinimalSoftwareWindow>);
+                impl Platform for TestPlatform {
+                    fn create_window_adapter(
+                        &self,
+                    ) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                        Ok(self.0.clone())
+                    }
+                }
+
+                let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+                assert!(
+                    slint::platform::set_platform(Box::new(TestPlatform(window.clone()))).is_ok()
+                );
+                let app = AppWindow::new().unwrap();
+                let weak = app.as_weak();
+                app.global::<MainFocus>().on_restore(move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.invoke_focus_shortcuts();
+                    }
+                });
+                app.set_library_open(true);
+                app.set_loaded(true);
+                app.set_playing(true);
+                app.set_active_key("42".into());
+                app.set_track_count(1);
+                app.show().unwrap();
+                let size = slint::PhysicalSize::new(880, 560);
+                window.set_size(size);
+
+                let render = |title: &str| {
+                    app.set_tracks(ModelRc::new(VecModel::from(vec![TrackRow {
+                        key: "42".into(),
+                        title: title.into(),
+                        available: true,
+                        ..TrackRow::default()
+                    }])));
+                    let mut pixels =
+                        slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(size.width, size.height);
+                    window.request_redraw();
+                    assert!(window.draw_if_needed(|renderer| {
+                        renderer.render(pixels.make_mut_slice(), size.width as usize);
+                    }));
+                    pixels
+                };
+                let empty = render("");
+                let titled = render("Tema de prueba");
+                let practice_reset = Rc::new(Cell::new(false));
+                let reset = practice_reset.clone();
+                app.on_reset_practice(move || reset.set(true));
+                app.set_practice_time("88:88".into());
+                let changed_time = render("Tema de prueba");
+                let changed_text = (0..80).find_map(|y| {
+                    (730..866).find_map(|x| {
+                        let pixel = y * size.width as usize + x;
+                        (changed_time.as_slice()[pixel] != titled.as_slice()[pixel])
+                            .then_some(slint::LogicalPosition::new(x as f32, y as f32))
+                    })
+                });
+                let practice_corner =
+                    changed_text.expect("El tiempo de práctica no se dibuja arriba a la derecha");
+                for event in [
+                    slint::platform::WindowEvent::PointerPressed {
+                        position: practice_corner,
+                        button: slint::platform::PointerEventButton::Left,
+                    },
+                    slint::platform::WindowEvent::PointerReleased {
+                        position: practice_corner,
+                        button: slint::platform::PointerEventButton::Left,
+                    },
+                ] {
+                    app.window().dispatch_event(event);
+                }
+                assert!(
+                    practice_reset.get(),
+                    "Práctica no responde en la esquina derecha"
+                );
+                app.set_practice_time("00:00".into());
+                app.set_track_duration_ms(1000.0);
+                app.set_cue_markers(ModelRc::new(VecModel::from(vec![CueMarker {
+                    slot: 2,
+                    position_ms: 500.0,
+                }])));
+                let with_cue = render("Tema de prueba");
+                assert!(
+                    with_cue
+                        .as_slice()
+                        .chunks_exact(size.width as usize)
+                        .skip(65)
+                        .take(105)
+                        .any(|row| row[440..560].contains(&slint::Rgb8Pixel {
+                            r: 74,
+                            g: 222,
+                            b: 128
+                        })),
+                    "el CUE guardado no se dibujó sobre la forma de onda"
+                );
+                app.set_cue_markers(ModelRc::default());
+                assert!(
+                    empty.as_bytes() != titled.as_bytes(),
+                    "el título no se dibujó"
+                );
+                assert!(
+                    (200..255).any(|y| (20..48).any(|x| titled.as_slice()
+                        [y * size.width as usize + x]
+                        == slint::Rgb8Pixel {
+                            r: 74,
+                            g: 163,
+                            b: 255
+                        })),
+                    "el símbolo de reproducción no se dibujó"
+                );
+                let clicked = Rc::new(RefCell::new(None));
+                let result = clicked.clone();
+                app.on_select_track(move |key| *result.borrow_mut() = Some(key));
+                let width = size.width as usize;
+                let icon_background = slint::Rgb8Pixel {
+                    r: 25,
+                    g: 46,
+                    b: 67,
+                };
+                let row_icon = (250..500)
+                    .flat_map(|y| (232..272).map(move |x| (x, y)))
+                    .find(|&(x, y)| titled.as_slice()[y * width + x] == icon_background)
+                    .expect("no aparece el botón de la fila");
+                let rows_with_color = |color| {
+                    (250..500)
+                        .filter(|&y| titled.as_slice()[y * width + row_icon.0 + 5] == color)
+                        .collect::<Vec<_>>()
+                };
+                let row = rows_with_color(slint::Rgb8Pixel {
+                    r: 24,
+                    g: 57,
+                    b: 83,
+                });
+                let icon = rows_with_color(icon_background);
+                let center =
+                    |rows: &[usize]| (rows.first().unwrap() + rows.last().unwrap()) as f32 / 2.0;
+                assert!(
+                    (center(&row) - center(&icon)).abs() <= 1.0,
+                    "el botón no está centrado en la fila"
+                );
+                let position = slint::LogicalPosition::new(row_icon.0 as f32, row_icon.1 as f32);
+                app.window().dispatch_event(WindowEvent::PointerPressed {
+                    position,
+                    button: PointerEventButton::Left,
+                });
+                app.window().dispatch_event(WindowEvent::PointerReleased {
+                    position,
+                    button: PointerEventButton::Left,
+                });
+                assert_eq!(
+                    clicked.borrow().as_ref().map(SharedString::as_str),
+                    Some("42")
+                );
+                let paused = Rc::new(std::cell::Cell::new(0));
+                let pauses = paused.clone();
+                app.on_pause_track(move || pauses.set(pauses.get() + 1));
+                let press = |text: &str| {
+                    app.window()
+                        .dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+                    app.window()
+                        .dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+                };
+                press(" ");
+                assert_eq!(paused.get(), 1);
+                let typed = Rc::new(RefCell::new(SharedString::default()));
+                let query = typed.clone();
+                app.on_search_tracks(move |text| *query.borrow_mut() = text);
+                let search_y = (row_icon.1.saturating_sub(34)..row_icon.1 + 8)
+                    .find(|&y| {
+                        [120, 180].into_iter().all(|x| {
+                            titled.as_slice()[y * size.width as usize + x]
+                                == (slint::Rgb8Pixel {
+                                    r: 25,
+                                    g: 35,
+                                    b: 51,
+                                })
+                        })
+                    })
+                    .expect("no se dibujó el campo de búsqueda con la paleta de oLooper");
+                let search = slint::LogicalPosition::new(100.0, search_y as f32 + 3.0);
+                app.window().dispatch_event(WindowEvent::PointerPressed {
+                    position: search,
+                    button: PointerEventButton::Left,
+                });
+                app.window().dispatch_event(WindowEvent::PointerReleased {
+                    position: search,
+                    button: PointerEventButton::Left,
+                });
+                press("x");
+                press(" ");
+                assert_eq!(typed.borrow().as_str(), "x ");
+                assert_eq!(paused.get(), 1);
+                app.window().dispatch_event(WindowEvent::PointerPressed {
+                    position: practice_corner,
+                    button: PointerEventButton::Left,
+                });
+                app.window().dispatch_event(WindowEvent::PointerReleased {
+                    position: practice_corner,
+                    button: PointerEventButton::Left,
+                });
+                press(" ");
+                assert_eq!(
+                    paused.get(),
+                    2,
+                    "el foco no regresó a los atajos tras pulsar un control"
+                );
+                let rows = Rc::new(VecModel::from(vec![LooperRow {
+                    key: "source".into(),
+                    title: "Looper".into(),
+                    count: 1,
+                    downloaded: false,
+                    cover: Default::default(),
+                }]));
+                app.set_loopers(ModelRc::from(rows.clone()));
+                let mut pixels_with_looper = titled.clone();
+                window.request_redraw();
+                assert!(window.draw_if_needed(|renderer| {
+                    renderer.render(pixels_with_looper.make_mut_slice(), width);
+                }));
+                let mut row = rows.row_data(0).unwrap();
+                let cover = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
+                    &vec![240; 32 * 32 * 3],
+                    32,
+                    32,
+                );
+                row.cover = slint::Image::from_rgb8(cover);
+                rows.set_row_data(0, row);
+                let mut pixels_with_cover = pixels_with_looper.clone();
+                window.request_redraw();
+                assert!(window.draw_if_needed(|renderer| {
+                    renderer.render(pixels_with_cover.make_mut_slice(), width);
+                }));
+                assert_ne!(
+                    pixels_with_looper.as_bytes(),
+                    pixels_with_cover.as_bytes(),
+                    "la miniatura no se dibujó"
+                );
+                app.set_tablist_rows(ModelRc::new(VecModel::from(vec![TablistRow {
+                    title: "Test looper".into(),
+                    url: "https://tablist.net/looper/test".into(),
+                    path: "looper/test".into(),
+                    tags: "DJ · scratch".into(),
+                    loops: "2".into(),
+                    date: "2025-01-02".into(),
+                    downloaded: false,
+                }])));
+                app.set_tablist_open(true);
+                let mut catalog_pixels = pixels_with_cover.clone();
+                window.request_redraw();
+                assert!(window.draw_if_needed(|renderer| {
+                    renderer.render(catalog_pixels.make_mut_slice(), width);
+                }));
+                assert_ne!(pixels_with_cover.as_bytes(), catalog_pixels.as_bytes());
+                assert!(
+                    (330..500).all(|y| (15..210)
+                        .all(|x| pixels_with_cover.as_slice()[y * width + x]
+                            == catalog_pixels.as_slice()[y * width + x])),
+                    "la barra lateral debe permanecer visible al abrir Tablist"
+                );
+                app.set_tablist_open(false);
+
+                app.set_wave_image(slint::Image::from_rgba8(waveform_pixels(
+                    &vec![0.6; WAVEFORM_BUCKETS],
+                )));
+                let mut pixels = titled;
+                let mut frames = Vec::with_capacity(60);
+                for frame in 0..60 {
+                    let start = Instant::now();
+                    app.set_position(frame as f32 * 15.0);
+                    assert!(window.draw_if_needed(|renderer| {
+                        renderer.render(pixels.make_mut_slice(), width);
+                    }));
+                    frames.push(start.elapsed());
+                }
+                frames.sort_unstable();
+                eprintln!(
+                    "Slint 880×560 con onda: p50 {:?}, p95 {:?}",
+                    frames[30], frames[56]
+                );
+                app.set_cue_editable(true);
+                app.set_cue_ready(true);
+                app.set_track_bpm(120.0);
+                app.set_speed(125.0);
+                assert_eq!(app.get_effective_bpm(), 150.0);
+                app.set_speed(50.0);
+                assert_eq!(app.get_effective_bpm(), 60.0);
+                app.set_speed(100.0);
+                let cues = Rc::new(RefCell::new(Vec::new()));
+                let clicked_cues = cues.clone();
+                app.on_jump_cue(move |slot| clicked_cues.borrow_mut().push(slot));
+                for (test_width, test_height) in [(880, 560), (1280, 800)] {
+                    window.set_size(slint::PhysicalSize::new(test_width, test_height));
+                    let mut frame =
+                        slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(test_width, test_height);
+                    cues.borrow_mut().clear();
+                    window.request_redraw();
+                    assert!(window.draw_if_needed(|renderer| {
+                        renderer.render(frame.make_mut_slice(), test_width as usize);
+                    }));
+                    for y in (200..320).step_by(5) {
+                        for x in (20..800).step_by(8) {
+                            let position = slint::LogicalPosition::new(x as f32, y as f32);
+                            for event in [
+                                WindowEvent::PointerPressed {
+                                    position,
+                                    button: PointerEventButton::Left,
+                                },
+                                WindowEvent::PointerReleased {
+                                    position,
+                                    button: PointerEventButton::Left,
+                                },
+                            ] {
+                                app.window().dispatch_event(event);
+                            }
+                            if (2..=4).all(|slot| cues.borrow().contains(&slot)) {
+                                break;
+                            }
+                        }
+                        if (2..=4).all(|slot| cues.borrow().contains(&slot)) {
+                            break;
+                        }
+                    }
+                    for slot in 2..=4 {
+                        assert!(
+                            cues.borrow().contains(&slot),
+                            "CUE {slot} no es accesible en {test_width}×{test_height}"
+                        );
+                    }
+                }
+                let configured = Rc::new(RefCell::new(Vec::new()));
+                let configured_result = configured.clone();
+                app.on_configure_custom_random(move |value| {
+                    configured_result.borrow_mut().push(value);
+                });
+                app.set_random_mode(2);
+                let mut frame = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(1280, 800);
+                window.request_redraw();
+                assert!(window.draw_if_needed(|renderer| {
+                    renderer.render(frame.make_mut_slice(), 1280);
+                }));
+                for y in (200..340).step_by(5) {
+                    for x in (300..850).step_by(8) {
+                        let position = slint::LogicalPosition::new(x as f32, y as f32);
+                        for event in [
+                            WindowEvent::PointerPressed {
+                                position,
+                                button: PointerEventButton::Left,
+                            },
+                            WindowEvent::PointerReleased {
+                                position,
+                                button: PointerEventButton::Left,
+                            },
+                        ] {
+                            app.window().dispatch_event(event);
+                        }
+                        if !configured.borrow().is_empty() {
+                            break;
+                        }
+                    }
+                    if !configured.borrow().is_empty() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    configured.borrow().first().map(SharedString::as_str),
+                    Some("10"),
+                    "no se pudo aplicar el intervalo personalizado"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn wait_for(rx: &mpsc::Receiver<Update>, predicate: impl Fn(&Update) -> bool) -> Update {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let update = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if predicate(&update) {
+                return update;
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual synthetic catalog benchmark"]
+    fn benchmark_catalog_refresh_and_single_row() {
+        let sample = Track {
+            id: 0,
+            title: "Beat 001".into(),
+            looper_name: "Looper".into(),
+            file_path: "/tmp/beat.wav".into(),
+            playback_path: "/tmp/beat.wav".into(),
+            exists: true,
+            audio_storage: "extracted".into(),
+            source_type: "custom".into(),
+            source_path: String::new(),
+            source_managed: false,
+            source_hash: String::new(),
+            source_sound_id: 0,
+            codec: "wav".into(),
+            sample_rate: 44100,
+            channels: 2,
+            duration_ms: 10000,
+            seek_samples: 0,
+            trimmed_leading: 0,
+            bpm: Some(120.0),
+            bpm_confidence: None,
+            bpm_source: None,
+            primary_cue_ms: 0,
+            loop_start_ms: 0,
+            loop_end_ms: 10000,
+            loop_enabled: true,
+            loop_start_frame: 0,
+            loop_end_frame: 441000,
+            loop_origin: "manual".into(),
+            loop_quality: 0.0,
+            loop_needs_review: false,
+            total_frames: 441000,
+            imported_at: 0,
+            updated_at: 0,
+            favorite: false,
+            tags: String::new(),
+            last_played_at: None,
+        };
+        for size in [10_000, 100_000] {
+            let tracks: Vec<_> = (0..size)
+                .map(|id| {
+                    let mut track = sample.clone();
+                    track.id = id as i64;
+                    track
+                })
+                .collect();
+            let filter = CatalogFilter::new(&tracks);
+            let target = size as i64 - 1;
+            let started = Instant::now();
+            for _ in 0..500 {
+                std::hint::black_box(
+                    tracks
+                        .iter()
+                        .find(|track| track.id == std::hint::black_box(target)),
+                );
+            }
+            let linear = started.elapsed();
+            let started = Instant::now();
+            for _ in 0..500 {
+                std::hint::black_box(filter.track(&tracks, std::hint::black_box(target)));
+            }
+            let indexed = started.elapsed();
+            eprintln!(
+                "{size} tracks: 500 last-track lookups linear {linear:?}, indexed {indexed:?}"
+            );
+            let visible = filter.matching_indices(&tracks, "", &Collection::All, &[]);
+            let mut rebuild = Vec::new();
+            let mut single = Vec::new();
+            for _ in 0..10 {
+                let start = Instant::now();
+                let indices = filter.matching_indices(&tracks, "", &Collection::All, &[]);
+                std::hint::black_box(visible_labels(&tracks, &indices));
+                rebuild.push(start.elapsed());
+                let start = Instant::now();
+                for (_, index) in visible
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, index)| **index == size / 2)
+                {
+                    std::hint::black_box(visible_labels(&tracks, &[*index]));
+                }
+                single.push(start.elapsed());
+            }
+            rebuild.sort_unstable();
+            single.sort_unstable();
+            eprintln!(
+                "{size} tracks: full refresh p50 {:?}, single row p50 {:?}",
+                rebuild[5], single[5]
+            );
+        }
+    }
+
+    #[test]
+    fn worker_opens_existing_library_loads_wav_and_rejects_empty_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        let source = dir.path().join("test.wav");
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36u32 + 1600).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&1600u32.to_le_bytes());
+        wav.extend_from_slice(&[0; 1600]);
+        wav[844..846].copy_from_slice(&16000i16.to_le_bytes());
+        std::fs::write(&source, &wav).unwrap();
+        drop(Library::open(&root).unwrap());
+        let (commands, rx) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let thread = std::thread::spawn(move || worker(rx, tx));
+        commands
+            .send(Command::Open(dir.path().to_path_buf()))
+            .unwrap();
+        wait_for(&updates, |u| matches!(u, Update::Error(_)));
+        assert!(!dir.path().join("olooper.db").exists());
+        commands.send(Command::Open(root.clone())).unwrap();
+        match wait_for(&updates, |u| matches!(u, Update::Library(..))) {
+            Update::Library(_, tracks) => assert!(tracks.is_empty()),
+            _ => unreachable!(),
+        }
+        commands
+            .send(Command::ImportConfigured(
+                vec![source.clone()],
+                false,
+                false,
+            ))
+            .unwrap();
+        match wait_for(&updates, |u| matches!(u, Update::ImportFinished(_))) {
+            Update::ImportFinished(summary) => assert!(summary.contains("añadida"), "{summary}"),
+            _ => unreachable!(),
+        }
+        let mut indexed_tracks = Library::read_tracks(&root).unwrap();
+        let indexed_id = indexed_tracks[0].id;
+        commands
+            .send(Command::AnalyzeBpm(root.clone(), indexed_id))
+            .unwrap();
+        match wait_for(&updates, |u| matches!(u, Update::BpmSuggestion(..))) {
+            Update::BpmSuggestion(path, id, result) => {
+                assert_eq!((path, id), (root.clone(), indexed_id));
+                assert!(result.is_ok());
+            }
+            _ => unreachable!(),
+        }
+        commands
+            .send(Command::SaveBpm(root.clone(), indexed_id, 128.0))
+            .unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::BpmSaved(_, _, bpm) if *bpm == 128.0),
+        );
+        assert_eq!(Library::read_tracks(&root).unwrap()[0].bpm, Some(128.0));
+        let index = CatalogFilter::new(&indexed_tracks);
+        assert_eq!(
+            index.track(&indexed_tracks, indexed_id).unwrap().id,
+            indexed_id
+        );
+        assert!(index.track(&indexed_tracks, i64::MAX).is_none());
+        let mut snapshot = indexed_tracks.clone();
+        snapshot[0].codec = "mp3".into();
+        let changes = HashMap::from([(indexed_id, true), (i64::MAX, false)]);
+        reconcile_favorites(&mut snapshot, &index, &changes);
+        assert!(snapshot[0].favorite);
+        assert_eq!(snapshot[0].codec, "mp3");
+        reconcile_favorites(&mut snapshot, &index, &HashMap::from([(indexed_id, false)]));
+        assert!(!snapshot[0].favorite);
+        indexed_tracks[0].id = indexed_id + 1;
+        assert!(index.track(&indexed_tracks, indexed_id).is_none());
+        commands
+            .send(Command::Search("no-such-track".into()))
+            .unwrap();
+        match wait_for(&updates, |u| matches!(u, Update::Tracks(_))) {
+            Update::Tracks(tracks) => assert!(tracks.is_empty()),
+            _ => unreachable!(),
+        }
+        commands.send(Command::Search(String::new())).unwrap();
+        let track_id = match wait_for(&updates, |u| matches!(u, Update::Tracks(_))) {
+            Update::Tracks(tracks) => {
+                assert_eq!(tracks.len(), 1);
+                tracks[0].key.parse().unwrap()
+            }
+            _ => unreachable!(),
+        };
+        commands.send(Command::ToggleFavorite(track_id)).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::TrackChanged(0, track) if track.favorite),
+        );
+        commands.send(Command::Favorites).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Tracks(tracks) if tracks.len() == 1),
+        );
+        commands.send(Command::ToggleFavorite(track_id)).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Tracks(tracks) if tracks.is_empty()),
+        );
+        commands.send(Command::Playlist(None)).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Tracks(tracks) if tracks.len() == 1),
+        );
+        commands.send(Command::Load(track_id)).unwrap();
+        let generation = match wait_for(&updates, |u| matches!(u, Update::Loaded(..))) {
+            Update::Loaded(id, _, generation, _) => {
+                assert_eq!(id, track_id);
+                generation
+            }
+            _ => unreachable!(),
+        };
+        let mut playing = false;
+        let mut waveform = false;
+        while !playing || !waveform {
+            match wait_for(&updates, |u| {
+                matches!(
+                    u,
+                    Update::Artwork(..) | Update::Status(_) | Update::Error(_)
+                )
+            }) {
+                Update::Artwork(owner, Some(pixels), _) => {
+                    assert_eq!(owner, generation);
+                    assert_eq!(pixels.width(), WAVEFORM_BUCKETS as u32);
+                    assert!(pixels.as_slice().iter().any(|pixel| pixel.a > 0));
+                    waveform = true;
+                }
+                Update::Status(status) => playing |= status.playing && status.position_frame > 0,
+                Update::Artwork(_, None, _) => panic!("missing waveform"),
+                Update::Error(error) => panic!("autoplay failed: {error}"),
+                _ => unreachable!(),
+            }
+        }
+        commands.send(Command::Pause).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Status(s) if s.loaded && !s.playing),
+        );
+        let before = Library::open(&root)
+            .unwrap()
+            .get_track(track_id)
+            .unwrap()
+            .unwrap()
+            .loop_enabled;
+        commands.send(Command::ToggleLoop).unwrap();
+        commands.send(Command::Search(String::new())).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::Tracks(_)));
+        let after = Library::open(&root)
+            .unwrap()
+            .get_track(track_id)
+            .unwrap()
+            .unwrap()
+            .loop_enabled;
+        assert_ne!(before, after);
+        commands.send(Command::SetCue(track_id, 2, 500.0)).unwrap();
+        wait_for(&updates, |u| {
+            matches!(
+                u,
+                Update::CueState(_, true, [Some(0), Some(50), None, None])
+            )
+        });
+        let metadata = Library::open(&root)
+            .unwrap()
+            .get_serato_metadata(track_id)
+            .unwrap();
+        assert!(metadata
+            .cues
+            .iter()
+            .any(|cue| cue.slot == 2 && cue.position_ms == 50));
+        commands.send(Command::JumpCue(2)).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Status(status) if status.position_ms == 50),
+        );
+        commands.send(Command::JumpCue(3)).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Message(message) if message.contains("CUE 3 guardado")),
+        );
+        assert!(Library::open(&root)
+            .unwrap()
+            .get_serato_metadata(track_id)
+            .unwrap()
+            .cues
+            .iter()
+            .any(|cue| cue.slot == 3 && cue.position_ms == 50));
+        commands.send(Command::ClearCue(3)).unwrap();
+        wait_for(&updates, |u| {
+            matches!(
+                u,
+                Update::CueState(_, true, [Some(0), Some(50), None, None])
+            )
+        });
+        assert!(!Library::open(&root)
+            .unwrap()
+            .get_serato_metadata(track_id)
+            .unwrap()
+            .cues
+            .iter()
+            .any(|cue| cue.slot == 3));
+        let destination = dir.path().join("export");
+        std::fs::create_dir(&destination).unwrap();
+        commands
+            .send(Command::ExportTrack(track_id, destination.clone()))
+            .unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Message(message) if message.contains("audio exportado")),
+        );
+        assert_eq!(std::fs::read_dir(destination).unwrap().count(), 1);
+        commands.send(Command::ConvertTrack(track_id)).unwrap();
+        let result = wait_for(&updates, |u| matches!(u, Update::ImportFinished(_)));
+        assert!(
+            matches!(result, Update::ImportFinished(message) if message.contains("convertido a MP3"))
+        );
+        let library = Library::open(&root).unwrap();
+        let converted = library.get_track(track_id).unwrap().unwrap();
+        assert_eq!(converted.codec, "mp3");
+        assert!(!can_convert_to_mp3(&converted));
+        assert_eq!(
+            cue_state(&library.get_serato_metadata(track_id).unwrap()),
+            [Some(0), Some(50), None, None]
+        );
+        commands
+            .send(Command::CreatePlaylist("Prueba".into()))
+            .unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Playlists(lists) if lists.iter().any(|name| name == "Prueba")),
+        );
+        commands.send(Command::AddToPlaylist(0)).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Message(message) if message.contains("añadida")),
+        );
+        commands.send(Command::Playlist(Some(0))).unwrap();
+        match wait_for(&updates, |u| matches!(u, Update::Tracks(_))) {
+            Update::Tracks(tracks) => assert_eq!(tracks.len(), 1),
+            _ => unreachable!(),
+        }
+        let playlists = Library::open(&root).unwrap().list_playlists().unwrap();
+        assert_eq!(playlists[0].track_ids.len(), 1);
+        commands.send(Command::Playlist(None)).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::Tracks(_)));
+        let other = dir.path().join("other.wav");
+        let mut other_wav = wav.clone();
+        let last = other_wav.len() - 1;
+        other_wav[last] = 1;
+        std::fs::write(&other, other_wav).unwrap();
+        commands.send(Command::Import(vec![other])).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::ImportFinished(_)));
+        commands.send(Command::RandomNow).unwrap();
+        let other_id = match wait_for(&updates, |u| matches!(u, Update::Loaded(..))) {
+            Update::Loaded(id, _, _, _) => id,
+            _ => unreachable!(),
+        };
+        assert_ne!(other_id, track_id);
+        commands.send(Command::AddToPlaylist(0)).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Message(message) if message.contains("añadida")),
+        );
+        commands.send(Command::Playlist(Some(0))).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Tracks(rows) if rows.len() == 2),
+        );
+        commands
+            .send(Command::MovePlaylistTrack(other_id, -1))
+            .unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Tracks(rows) if rows.len() == 2 && rows[0].key == other_id.to_string()),
+        );
+        assert_eq!(
+            Library::open(&root).unwrap().list_playlists().unwrap()[0].track_ids,
+            vec![other_id, track_id]
+        );
+        commands.send(Command::ConfigureRandom(Some(2))).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::RandomStatus(true, _)));
+        commands.send(Command::ConfigureRandom(None)).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::RandomStatus(false, _)));
+        commands.send(Command::DeletePlaylist(0)).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Message(message) if message.contains("Playlist eliminada")),
+        );
+        assert!(Library::open(&root)
+            .unwrap()
+            .list_playlists()
+            .unwrap()
+            .is_empty());
+        let managed = Library::open(&root)
+            .unwrap()
+            .get_track(other_id)
+            .unwrap()
+            .unwrap()
+            .file_path;
+        commands
+            .send(Command::DeleteTrack(other_id, false))
+            .unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Message(message) if message == "Eliminado de la biblioteca."),
+        );
+        assert!(PathBuf::from(managed).exists());
+        assert!(Library::open(&root)
+            .unwrap()
+            .get_track(other_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(std::fs::read(source).unwrap(), wav);
+        drop(commands);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn deleting_downloaded_looper_removes_managed_audio_even_if_preserve_was_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36u32 + 1600).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&1600u32.to_le_bytes());
+        wav.extend_from_slice(&[0; 1600]);
+        let library = Library::open(&root).unwrap();
+        let report = library.import_tablist_track(
+            "Descargado",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://tablist.net/looper/test",
+            "loop-1",
+            "Pista",
+            "wav",
+            &wav,
+            None,
+        );
+        assert!(report.added, "{:?}", report.error);
+        let track = library
+            .get_track(report.track_id.unwrap())
+            .unwrap()
+            .unwrap();
+        let path = PathBuf::from(&track.file_path);
+        assert!(looper_rows(&[track])[0].downloaded);
+        drop(library);
+        let (commands, rx) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let thread = std::thread::spawn(move || worker(rx, tx));
+        commands.send(Command::Open(root.clone())).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::Library(..)));
+        commands
+            .send(Command::DeleteLooper(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                false,
+            ))
+            .unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Message(message) if message == "Eliminado de la biblioteca."),
+        );
+        assert!(!path.exists());
+        assert!(Library::read_tracks(&root).unwrap().is_empty());
+        drop(commands);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn create_library_only_in_empty_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let occupied = temp.path().join("occupied");
+        let empty = temp.path().join("empty");
+        std::fs::create_dir(&occupied).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::write(occupied.join("keep.txt"), b"keep").unwrap();
+        let (commands, rx) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let thread = std::thread::spawn(move || worker(rx, tx));
+        commands.send(Command::Create(occupied.clone())).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::Error(_)));
+        assert!(!occupied.join("olooper.db").exists());
+        assert_eq!(std::fs::read(occupied.join("keep.txt")).unwrap(), b"keep");
+        commands.send(Command::Create(empty.clone())).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::Library(..)));
+        assert!(empty.join("olooper.db").is_file());
+        drop(commands);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn imports_synthetic_swf_without_modifying_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        drop(Library::open(&root).unwrap());
+        let mut tag = olooper_core::import::fixture::define_sound_tag(
+            23,
+            olooper_core::import::swf::FORMAT_ADPCM,
+            &[0, 0, 0, 0],
+        );
+        tag[5..9].copy_from_slice(&2u32.to_le_bytes());
+        let swf = olooper_core::import::fixture::fws_file(10, &tag);
+        let source = temp.path().join("looper.swf");
+        std::fs::write(&source, &swf).unwrap();
+        let (commands, rx) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let thread = std::thread::spawn(move || worker(rx, tx));
+        commands.send(Command::Open(root.clone())).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::Library(..)));
+        commands
+            .send(Command::Import(vec![source.clone()]))
+            .unwrap();
+        match wait_for(&updates, |u| matches!(u, Update::ImportFinished(_))) {
+            Update::ImportFinished(summary) => assert!(summary.contains("1 añadidas"), "{summary}"),
+            _ => unreachable!(),
+        }
+        let library = Library::open(&root).unwrap();
+        let tracks = library.list_tracks().unwrap();
+        assert_eq!(tracks.len(), 1);
+        let mut other = tracks[0].clone();
+        other.id += 1;
+        let mut missing = other.clone();
+        missing.id += 1;
+        missing.exists = false;
+        let choices = vec![tracks[0].clone(), other.clone(), missing];
+        let mut rng = rand::rng();
+        assert_eq!(
+            random_candidate(&choices, &[0, 1, 2, 99], Some(tracks[0].id), &mut rng)
+                .unwrap()
+                .id,
+            other.id
+        );
+        assert!(random_candidate(&choices, &[0, 2], Some(tracks[0].id), &mut rng).is_none());
+        assert_eq!(tracks[0].audio_storage, "embedded");
+        assert!(!tracks[0].source_managed);
+        assert_eq!(
+            PathBuf::from(&tracks[0].file_path).canonicalize().unwrap(),
+            source.canonicalize().unwrap()
+        );
+        assert_eq!(
+            tracks[0].playback_path,
+            format!("embedded:{}", tracks[0].id)
+        );
+        assert!(
+            library
+                .playback_request(tracks[0].id)
+                .unwrap()
+                .decode()
+                .unwrap()
+                .frames()
+                > 0
+        );
+        assert_eq!(std::fs::read(source).unwrap(), swf);
+        drop(commands);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn folder_import_applies_copy_option_to_each_looper() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        let folder = temp.path().join("inputs");
+        std::fs::create_dir(&folder).unwrap();
+        drop(Library::open(&root).unwrap());
+        let mut sources = Vec::new();
+        for id in [21, 22] {
+            let mut tag = olooper_core::import::fixture::define_sound_tag(
+                id,
+                olooper_core::import::swf::FORMAT_ADPCM,
+                &[0, 0, 0, 0],
+            );
+            tag[5..9].copy_from_slice(&2u32.to_le_bytes());
+            let swf = olooper_core::import::fixture::fws_file(10, &tag);
+            let path = folder.join(format!("{id}.swf"));
+            std::fs::write(&path, &swf).unwrap();
+            sources.push((path, swf));
+        }
+        let (commands, rx) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let thread = std::thread::spawn(move || worker(rx, tx));
+        commands.send(Command::Open(root.clone())).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::Library(..)));
+        commands
+            .send(Command::ImportFolder(folder, false, true))
+            .unwrap();
+        let result = wait_for(&updates, |u| matches!(u, Update::ImportFinished(_)));
+        if let Update::ImportFinished(summary) = result {
+            assert!(!summary.contains("Error:"), "{summary}");
+        }
+        let tracks = Library::open(&root).unwrap().list_tracks().unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks
+            .iter()
+            .all(|track| track.source_managed && track.audio_storage == "embedded"));
+        for (path, swf) in sources {
+            assert_eq!(std::fs::read(path).unwrap(), swf);
+        }
+        drop(commands);
+        thread.join().unwrap();
+    }
+}

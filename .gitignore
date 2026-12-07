@@ -1,12 +1,11 @@
 # Deps & build outputs
 node_modules/
 dist/
-src-tauri/target/
+crates/olooper-core/target/
+crates/olooper-slint/target/
+crates/olooper-tablist-wry/target/
 oLooper.app/
 oLooper-*.app/
-
-# Tauri generated (icons/ IS committed: required at compile time)
-src-tauri/gen/
 
 # Env & OS
 .env

@@ -1,0 +1,21 @@
+[package]
+name = "olooper-slint"
+version = "0.8.1"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+olooper-core = { path = "../olooper-core" }
+rfd = "0.15"
+rand = "0.9"
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+slint = { version = "=1.12.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "renderer-femtovg", "compat-1-2", "unstable-winit-030"] }
+
+[build-dependencies]
+slint-build = "=1.12.1"
+
+[dev-dependencies]
+tempfile = "3"
+olooper-core = { path = "../olooper-core", features = ["test-fixtures"] }
