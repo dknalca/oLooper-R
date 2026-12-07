@@ -2,6 +2,8 @@
 
 Prototipo de reproductor y biblioteca de loops con interfaz nativa Slint y núcleo Rust. La integración con Tablist utiliza un auxiliar Wry con un webview para App Check; no requiere Tauri ni React.
 
+![Biblioteca y reproductor de oLooper-R](docs/screenshots/slint-biblioteca-0.9.png)
+
 ## Descarga
 
 [oLooper-R 0.9.0 para Mac Intel](https://github.com/dknalca/oLooper-R/releases/tag/v0.9.0). Requiere macOS 11 o posterior.
@@ -74,6 +76,6 @@ Para más detalles sobre funciones, seguridad y limitaciones, consulta
 
 El código de oLooper-R se publica bajo la [licencia MIT](LICENSE). Slint se utiliza bajo su [licencia royalty-free para aplicaciones de escritorio](https://github.com/slint-ui/slint/blob/v1.12.1/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md). Las demás dependencias conservan sus propias licencias.
 
-[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev/)
-
 Los documentos y decisiones anteriores son registros históricos y pueden describir la arquitectura React/Tauri retirada. El [README anterior](docs/README-tauri-historico.md) se conserva como referencia histórica, no como instrucciones vigentes.
+
+<a href="https://slint.dev/"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="120"></a>
