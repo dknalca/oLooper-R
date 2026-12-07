@@ -24,7 +24,7 @@ El bundle de prueba para Mac Intel incluye el auxiliar `oLooper-Tablist` junto a
 
 En macOS Intel se identificó que el filtro de navegación también se aplicaba a los iframes y bloqueaba reCAPTCHA. Se permiten sus rutas HTTPS específicas en los dominios oficiales, manteniendo la comprobación separada del origen de la página principal. Después, Wry resolvió un looper real mediante App Check y la prueba de Slint importó sus ocho pistas en una biblioteca temporal ya abierta en el mismo proceso. Una ejecución anterior resolvió el looper pero falló en las descargas; al repetirla pasó, sin que se haya determinado la causa del fallo. No se ha eludido App Check ni se garantiza la disponibilidad del servicio.
 
-La integración se probó pasando el ejecutable Wry mediante `OLOOPER_TABLIST_TEST_HELPER` a la prueba ignorada de red; esa variable solo existe para pruebas. Para una distribución hay que instalar el ejecutable Wry junto a Slint con el nombre `oLooper-Tablist` (`oLooper-Tablist.exe` en Windows). No se ha reemplazado ningún auxiliar de las aplicaciones existentes ni generado una nueva aplicación. Quedan por comprobar el foco durante una descarga interactiva, la cancelación en red y Windows.
+La integración se probó pasando el ejecutable Wry mediante `OLOOPER_TABLIST_TEST_HELPER` a la prueba ignorada de red; esa variable solo existe para pruebas. Para una distribución hay que instalar el ejecutable Wry junto a Slint con el nombre `oLooper-Tablist` (`oLooper-Tablist.exe` en Windows). La versión 0.9.0 para Mac Intel incluye este auxiliar. Quedan por comprobar el foco durante una descarga interactiva, la cancelación en red y Windows.
 
 El auxiliar rechaza un destino inicial fuera de Tablist antes de abrir el webview y convierte un pánico del trabajador en un error, para no dejar esperando indefinidamente el bucle de la ventana. Las pruebas del protocolo comprueban que las solicitudes inválidas sin webview devuelven errores estructurados. Una segunda ejecución de la importación real con Wry también pasó en una biblioteca temporal; esto no garantiza que las descargas futuras ni el comportamiento de foco funcionen siempre.
 
@@ -68,7 +68,7 @@ La ventana de asignación MIDI agrupa acciones por función, identifica la entra
 
 Mientras reproduce una pista con portada, tras un minuto sin interacción en la ventana se muestra la portada ampliada; la actividad la cierra. En **Preferencias → Pantalla…** se puede cambiar el tiempo en segundos (0 la desactiva), elegir onda estrecha, normal o amplia, u ocultarla. En ese caso permanece una franja compacta con título, BPM y Pitch. En macOS se añade experimentalmente una entrada nativa «Preferencias…» al menú de la aplicación con ⌘,; el menú propio se mantiene como alternativa. La integración nativa aún requiere validación interactiva. Los ajustes se guardan en `display.json` dentro de las preferencias independientes de Slint; no modifican la biblioteca. El prototipo aún no ofrece edición completa de playlists ni todas las preferencias anteriores. Las pruebas automatizadas usan bibliotecas temporales, verifican el clic sobre el botón de una pista y comprueban que el motor reproduce un WAV, avanza y se puede pausar. También prueban que el SWF sigue siendo la fuente de reproducción, la copia opcional por carpeta y que se generan los picos de la onda. No evalúan lo que se oye, el rendimiento con bibliotecas grandes ni las transiciones temporizadas reales. Windows queda pendiente.
 
-Preferencias permite ocultar las playlists sin eliminarlas. En el menú contextual de un looper o una pista se puede quitar del catálogo y elegir si conservar los archivos o borrar las copias gestionadas sin referencias; los originales externos se conservan. Eliminar una playlist conserva sus pistas. La edición de BPM admite escritura directa y pulsación repetida de «Tap tempo»; hay que guardar el resultado explícitamente. Estas interacciones requieren aún comprobación manual en la interfaz.
+Preferencias permite ocultar las playlists sin eliminarlas. El menú contextual permite quitar pistas y loopers del catálogo; el tratamiento de sus archivos gestionados depende del tipo de looper, como se detalla más abajo. Los originales externos se conservan. Eliminar una playlist conserva sus pistas. La edición de BPM admite escritura directa y pulsación repetida de «Tap tempo»; hay que guardar el resultado explícitamente. Estas interacciones requieren aún comprobación manual en la interfaz.
 
 Al finalizar una importación, la lectura del catálogo se realiza en el trabajador de importación mediante una conexión SQLite de solo lectura, sin repetir migraciones ni recuperación. El transporte sigue atendiendo órdenes durante esa lectura. Cuando está parado y sin cargas pendientes, el trabajador reduce la frecuencia de consulta del motor; una orden lo despierta inmediatamente.
 
@@ -80,13 +80,15 @@ El recorrido automatizado del trabajador local (biblioteca temporal, importació
 
 Cambio posterior a v16: al cambiar una favorita fuera de la colección Favoritas, el trabajador envía únicamente las filas afectadas en lugar de reconstruir el modelo completo; si cambian los términos de búsqueda o se está en Favoritas, recalcula la vista. El adaptador comprueba el identificador de la fila antes de actualizarla. Hay pruebas automatizadas y una medición sintética arriba, pero no se ha validado con una biblioteca grande real.
 
-La cabecera y las filas principales y avanzadas del transporte están separadas en componentes, incluidos CUE y el selector Random; los controles se distribuyen en filas para aprovechar mejor ventanas estrechas. Una prueba de renderizado por software comprueba que CUE 2–4 reciben clics en 880 × 560 y 1280 × 800 y que, al seleccionar el modo personalizado mediante la API de la prueba, el botón Aplicar entrega el intervalo. No verifica la selección mediante el desplegable ni sustituye la inspección visual en macOS o la transición audible.
+La cabecera y los controles del transporte están separados en componentes, incluidos CUE y el selector Random. Una prueba de renderizado por software comprueba que CUE 2–4 reciben clics en 880 × 560 y 1280 × 800 y que, al seleccionar el modo personalizado mediante la API de la prueba, el botón Aplicar entrega el intervalo. No verifica la selección mediante el desplegable ni sustituye la inspección visual en macOS o la transición audible.
 
 En una medición sintética en Mac Intel con 100 000 pistas y 40 consultas, el filtro pasó de 47 ms a 12 ms por consulta; construir el índice llevó 38 ms. La medición excluye SQLite y el renderizado de la tabla.
 
 Se incluye el renderizador acelerado FemtoVG y se conserva la alternativa por software (`SLINT_BACKEND=winit-software` al ejecutar desde terminal). La fluidez y compatibilidad real de la aceleración deben comprobarse en el Mac de destino; las mediciones anteriores con el renderizador por software no prueban su rendimiento.
 
-Slint 1.12.1 tiene opciones de licencia específicas; antes de distribuir un producto que lo incorpore hay que comprobar las condiciones aplicables y su compatibilidad con la licencia elegida para oLooper. Este prototipo no constituye una decisión de distribución ni de licencia del proyecto.
+El código de oLooper-R es MIT. Slint 1.12.1 se utiliza bajo su licencia
+royalty-free para aplicaciones de escritorio; al distribuirlo deben respetarse
+sus condiciones y mantenerse la atribución indicada en el README.
 # Integración: recuperación ante fallos de hilos
 
 La apertura de biblioteca y la importación comunican un error terminal si su
@@ -141,10 +143,11 @@ selección de filas y su publicación siguen en el transporte. No se ha medido
 la latencia de interfaz antes y después en una sesión real.
 # Ajustes de biblioteca, audio y transporte
 
-- Al eliminar un looper descargado de Tablist se solicita confirmación y se
-  eliminan sus archivos gestionados junto con las entradas del catálogo. Los
-  originales externos siguen protegidos. Para otros loopers se mantiene la
-  elección de conservar o borrar archivos gestionados.
+- Al eliminar un looper descargado de Tablist o con audio extraído se solicita
+  confirmación y se eliminan sus archivos gestionados junto con las entradas
+  del catálogo. La carpeta se retira si queda vacía; no se borran archivos
+  desconocidos ni originales externos. Para loopers incrustados se mantiene
+  la elección de conservar o borrar copias gestionadas.
 - Audio distingue el valor seleccionado «Sistema» de la frecuencia del flujo
   abierto. El búfer fijo se muestra como solicitado; cuando el sistema decide
   el tamaño, CPAL no lo proporciona aquí y se indica como desconocido.
