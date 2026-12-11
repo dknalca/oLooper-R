@@ -21,3 +21,13 @@ initialization or audio readiness.
 - [ ] The logo lands over the toolbar logo without leaving a second logo or
   blocking the app after the intro completes.
 - [ ] Library setup and audio initialization continue while the intro animates.
+
+## Slint implementation
+
+The Slint interface displays an introductory overlay using the application icon
+and a randomly selected attributed quote. Timers fade the quote, move the logo
+to the header, then remove the overlay without waiting for library or audio work.
+On Windows the transition is shortened when system client-area animations are
+disabled. Other platforms currently use the standard timing; system reduced
+motion detection there remains pending. Timing and visual alignment still
+require interactive verification across window sizes and platforms.

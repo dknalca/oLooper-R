@@ -3571,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "olooper-core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64",
  "cpal",
@@ -3598,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "olooper-slint"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "image",
  "olooper-core",

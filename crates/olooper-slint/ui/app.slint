@@ -272,7 +272,7 @@ component AppHeader inherits Rectangle {
         padding: 0px; padding-left: 14px; spacing: 8px; alignment: start;
         Image { source: @image-url("icons/app.png"); width: 24px; height: 24px; }
         Cell { text: "oLooper"; color: Theme.text; font-size: 14px; font-weight: 700; }
-        Cell { text: "v0.9.0 · Slint"; font-size: 10px; }
+        Cell { text: "v0.9.1 · Slint"; font-size: 10px; }
         Action { text: "Biblioteca…"; enabled: !root.importing; clicked => { root.choose-library(); } }
         Action { text: "Crear…"; enabled: !root.importing; clicked => { root.create-library(); } }
         Action { text: root.importing ? "Importando…" : "Importar archivos"; enabled: root.library-open && !root.importing; clicked => { root.import-files(); } }
@@ -601,12 +601,18 @@ export component ShortcutsWindow inherits Window {
 }
 
 export component AppWindow inherits Window {
-    title: "oLooper";
+    title: "oLooper-R";
+    icon: @image-url("icons/app.png");
     preferred-width: 1180px;
     preferred-height: 760px;
     min-width: 880px;
     min-height: 560px;
     background: Theme.app;
+    in property <int> intro-stage: 0;
+    in property <length> intro-header-y: 13px;
+    in property <bool> intro-reduced-motion: false;
+    in property <string> intro-quote;
+    in property <string> intro-attribution;
     in property <[TrackRow]> tracks;
     in property <[string]> playlists;
     in property <[LooperRow]> loopers;
@@ -727,6 +733,7 @@ export component AppWindow inherits Window {
     public function focus-shortcuts() { shortcuts.focus(); }
     forward-focus: shortcuts;
     init => { Palette.color-scheme = ColorScheme.dark; shortcuts.focus(); }
+    // NATIVE_MENU_BEGIN
     MenuBar {
         Menu {
             title: "Preferencias";
@@ -759,6 +766,7 @@ export component AppWindow inherits Window {
             MenuItem { title: "Mostrar atajos…"; activated => { root.show-shortcuts(); } }
         }
     }
+    // NATIVE_MENU_END
     shortcuts := FocusScope {
         width: parent.width; height: parent.height;
         key-pressed(event) => {
@@ -802,6 +810,7 @@ export component AppWindow inherits Window {
         width: parent.width; height: parent.height;
         padding: 0px;
         spacing: 0px;
+        // WINDOWS_MENU_INSERT
         AppHeader {
             importing: root.importing;
             library-open: root.library-open;
@@ -1279,6 +1288,39 @@ export component AppWindow inherits Window {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             source: root.cover-image; image-fit: contain;
             animate width, height { duration: 300ms; easing: ease-in-out; }
+        }
+    }
+    if root.intro-stage > 0: Rectangle {
+        width: parent.width; height: parent.height;
+        background: Theme.app;
+        opacity: root.intro-stage >= 3 ? 0 : 1;
+        animate opacity { duration: root.intro-reduced-motion ? 100ms : 500ms; }
+        TouchArea { width: parent.width; height: parent.height; }
+        Image {
+            source: @image-url("icons/app.png");
+            image-fit: contain;
+            width: root.intro-stage >= 2 ? 24px : 176px;
+            height: self.width;
+            x: root.intro-stage >= 2 ? 16px : (parent.width - self.width) / 2;
+            y: root.intro-stage >= 2 ? root.intro-header-y : parent.height * 0.38 - self.height / 2;
+            animate x, y, width, height { duration: root.intro-reduced-motion ? 150ms : 1800ms; easing: ease-in-out; }
+        }
+        VerticalBox {
+            x: parent.width * 0.15; y: parent.height * 0.61;
+            width: parent.width * 0.7;
+            spacing: 12px;
+            opacity: root.intro-stage >= 2 ? 0 : 1;
+            animate opacity { duration: root.intro-reduced-motion ? 100ms : 500ms; }
+            Text {
+                text: "“" + root.intro-quote + "”";
+                color: Theme.text; font-size: 16px;
+                horizontal-alignment: center; wrap: word-wrap;
+            }
+            Text {
+                text: root.intro-attribution;
+                color: Theme.accent; font-size: 11px;
+                horizontal-alignment: center;
+            }
         }
     }
     }

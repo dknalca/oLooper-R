@@ -67,6 +67,13 @@ impl DisplayPreferences {
 }
 
 pub fn directory() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    if let Some(portable) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| portable_directory(&exe))
+    {
+        return Some(portable);
+    }
     #[cfg(target_os = "macos")]
     let base =
         std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support"));
@@ -77,6 +84,40 @@ pub fn directory() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")));
     base.map(|path| path.join("oLooper-Slint"))
+}
+
+#[cfg(target_os = "windows")]
+pub fn portable_library() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    portable_directory(&exe)?;
+    Some(exe.parent()?.join("Library"))
+}
+
+#[cfg(target_os = "windows")]
+pub fn single_file_mode() -> bool {
+    std::env::var_os("OLOOPER_SINGLE_FILE").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn single_file_mode() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn portable_library() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn portable_directory(executable: &Path) -> Option<PathBuf> {
+    let parent = executable.parent()?;
+    let marker = parent.join("olooper-portable.mode");
+    // Only the explicit marker enables portable preferences.
+    if fs::symlink_metadata(marker).ok()?.file_type().is_file() {
+        Some(parent.join("preferences"))
+    } else {
+        None
+    }
 }
 
 pub fn read(path: &Path) -> Result<Option<serde_json::Value>, String> {
@@ -155,6 +196,18 @@ fn replace(source: &Path, destination: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_preferences_require_explicit_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("oLooper-R.exe");
+        assert_eq!(portable_directory(&exe), None);
+        fs::write(dir.path().join("olooper-portable.mode"), b"").unwrap();
+        assert_eq!(
+            portable_directory(&exe),
+            Some(dir.path().join("preferences"))
+        );
+    }
 
     #[test]
     fn preferences_round_trip_and_reject_large_inputs() {

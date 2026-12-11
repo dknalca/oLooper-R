@@ -1,0 +1,48 @@
+        Rectangle {
+            height: 36px;
+            background: Theme.surface;
+            border-color: Theme.border;
+            border-width: 1px;
+            HorizontalBox {
+                padding-left: 8px; padding-right: 8px; spacing: 5px;
+                Action { text: "Preferencias"; width: 110px; clicked => { root.show-preferences(); } }
+                Rectangle {
+                    width: 110px; height: 28px; vertical-stretch: 0;
+                    Action { text: "Archivo"; width: parent.width; clicked => { file-menu.show(); } }
+                    file-menu := PopupWindow {
+                        x: 0; y: parent.height; width: 210px; height: 140px;
+                        Rectangle {
+                            background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 6px;
+                            VerticalBox {
+                                padding: 5px; spacing: 4px;
+                                Action { text: "Abrir biblioteca…"; left-aligned: true; clicked => { file-menu.close(); root.choose-library(); } }
+                                Action { text: "Importar archivos…"; left-aligned: true; enabled: root.library-open && !root.importing; clicked => { file-menu.close(); root.import-files(); } }
+                                Action { text: "Importar carpeta…"; left-aligned: true; enabled: root.library-open && !root.importing; clicked => { file-menu.close(); root.import-folder(); } }
+                                Action { text: "Cancelar importación"; left-aligned: true; enabled: root.import-cancelable; clicked => { file-menu.close(); root.cancel-import(); } }
+                            }
+                        }
+                    }
+                }
+                Action { text: "Audio"; width: 110px; clicked => { root.show-audio(); } }
+                Action { text: "MIDI"; width: 110px; clicked => { root.show-midi(); } }
+                Rectangle {
+                    width: 110px; height: 28px; vertical-stretch: 0;
+                    Action { text: "Reproducción"; width: parent.width; clicked => { playback-menu.show(); } }
+                    playback-menu := PopupWindow {
+                        x: 0; y: parent.height; width: 225px; height: 140px;
+                        Rectangle {
+                            background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 6px;
+                            VerticalBox {
+                                padding: 5px; spacing: 4px;
+                                Action { text: "Reproducir"; left-aligned: true; enabled: root.loaded; clicked => { playback-menu.close(); root.play-track(); } }
+                                Action { text: "Pausar"; left-aligned: true; enabled: root.playing; clicked => { playback-menu.close(); root.pause-track(); } }
+                                Action { text: "Parar"; left-aligned: true; enabled: root.loaded; clicked => { playback-menu.close(); root.stop-track(); } }
+                                Action { text: root.pitch-lock ? "Desactivar bloqueo de tono" : "Activar bloqueo de tono"; left-aligned: true; enabled: root.loaded; clicked => { playback-menu.close(); root.toggle-pitch-lock(); } }
+                            }
+                        }
+                    }
+                }
+                Action { text: "Atajos"; width: 110px; clicked => { root.show-shortcuts(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }

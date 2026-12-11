@@ -26,6 +26,7 @@ pub use bpm::BpmOutcome;
 pub use bpm::TempoSuggestion;
 pub use folders::{FolderScan, LinkedFolder};
 mod operations;
+mod portable;
 mod recovery;
 mod serato;
 
@@ -313,6 +314,7 @@ impl Library {
             root: root.to_path_buf(),
             operations: operations.clone(),
         };
+        library.relocate_portable()?;
         library.recover_quarantined()?;
         #[cfg(target_os = "windows")]
         library.recover_metadata_files()?;

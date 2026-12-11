@@ -45,11 +45,19 @@ fn helper_path() -> Result<PathBuf, String> {
 }
 
 fn call(args: &[&OsStr], mut consume: impl FnMut(Value)) -> Result<(), String> {
-    let mut child = Command::new(helper_path()?)
+    let mut command = Command::new(helper_path()?);
+    command
         .arg("--slint-tablist")
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Keep the command-line helper's piped protocol without flashing a console.
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| format!("No se pudo iniciar el auxiliar de Tablist: {error}"))?;
 

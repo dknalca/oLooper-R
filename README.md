@@ -15,12 +15,22 @@ Prototipo de reproductor y biblioteca de loops con interfaz nativa Slint y núcl
 
 ## Descarga
 
-[oLooper-R 0.9.0 para Mac Intel](https://github.com/dknalca/oLooper-R/releases/tag/v0.9.0). Requiere macOS 11 o posterior.
+- [oLooper-R 0.9.1 para Windows x64](https://github.com/dknalca/oLooper-R/releases/tag/v0.9.1):
+  instalador por usuario o portable de un solo ejecutable.
+- [oLooper-R 0.9.0 para Mac Intel](https://github.com/dknalca/oLooper-R/releases/tag/v0.9.0):
+  requiere macOS 11 o posterior. No hay paquete macOS 0.9.1.
 
-La aplicación de macOS no está firmada ni notarizada. Actualmente no hay
-instalador Windows publicado. El código y las aplicaciones de prueba locales
-pueden contener cambios posteriores que todavía no forman parte de la versión
-0.9.0 publicada.
+Las versiones son experimentales y no están firmadas; macOS tampoco está
+notarizada. Windows puede mostrar un aviso de SmartScreen. Tablist requiere
+Microsoft Edge WebView2 Runtime y conexión a internet.
+
+La versión portable se extrae temporalmente al ejecutarse. En el primer inicio,
+elige una biblioteca existente o crea una nueva en una carpeta externa; las
+preferencias permanecen en el equipo. Las bibliotecas nuevas creadas desde el
+portable pueden trasladarse, pero los archivos originales externos y carpetas
+vinculadas no se trasladan automáticamente. Al importar SWF/EXE, extrae el audio
+o copia la fuente para llevarla contigo. Cierra la aplicación antes de expulsar
+el USB y conserva copias de seguridad.
 
 ## Funciones
 
@@ -69,6 +79,13 @@ comandos generan una aplicación de prueba **sin instalador**; no se ha
 validado su funcionamiento interactivo en Windows. Una copia del repositorio
 solo incluye los cambios que se hayan subido a la rama utilizada.
 
+Para empaquetar el instalador o el ejecutable portable se requiere NSIS:
+
+```powershell
+.\scripts\build-windows-installer.ps1
+.\scripts\build-windows-single-file.ps1
+```
+
 ### Pruebas
 
 ```sh
@@ -84,6 +101,8 @@ Para más detalles sobre funciones, seguridad y limitaciones, consulta
 [índice de documentación](docs/README.md).
 
 El código de oLooper-R se publica bajo la [licencia MIT](LICENSE). Slint se utiliza bajo su [licencia royalty-free para aplicaciones de escritorio](https://github.com/slint-ui/slint/blob/v1.12.1/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md). Las demás dependencias conservan sus propias licencias.
+
+Interfaz creada con [Slint](https://slint.dev/).
 
 Los documentos y decisiones anteriores son registros históricos y pueden describir la arquitectura React/Tauri retirada. El [README anterior](docs/README-tauri-historico.md) se conserva como referencia histórica, no como instrucciones vigentes.
 

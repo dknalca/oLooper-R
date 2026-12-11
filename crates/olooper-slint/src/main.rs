@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 use olooper_core::{
     catalog::{Playlist, Track},
     import_jobs::{self, ImportJob, ImportKind, TablistPage, TablistProvider, TablistTrack},
@@ -21,6 +26,7 @@ mod mac_preferences;
 mod midi;
 mod playhead;
 mod settings;
+mod startup;
 mod tablist;
 
 const WAVEFORM_BUCKETS: usize = 4096;
@@ -746,7 +752,16 @@ fn prepare_library(path: PathBuf, create: bool) -> Result<PreparedLibrary, Strin
             "La carpeta no contiene olooper.db; no se ha creado ninguna biblioteca.".into(),
         );
     }
+    let portable = settings::portable_library().as_ref() == Some(&path);
+    if portable && !create && !Library::is_portable_catalog(&path)? {
+        return Err(
+            "La biblioteca del USB no está marcada como portable; no se ha modificado.".into(),
+        );
+    }
     let library = Library::open(&path)?;
+    if create && (portable || settings::single_file_mode()) {
+        library.enable_portable()?;
+    }
     let tracks = library.list_tracks()?;
     let filter = CatalogFilter::new(&tracks);
     Ok(PreparedLibrary {
@@ -1940,6 +1955,19 @@ fn ask_import_options() -> Option<(bool, bool)> {
         "Importar loopers: fuente",
         "¿Copiar también los archivos SWF o EXE a la biblioteca?\n\nSi eliges No, conserva los originales en su ubicación para poder reproducir los loopers sin extracción.",
     )?;
+    if (settings::portable_library().is_some() || settings::single_file_mode()) && !extract && !copy
+    {
+        let proceed = rfd::MessageDialog::new()
+            .set_title("Archivos externos en modo portable")
+            .set_description(
+                "Sin extraer el audio ni copiar los archivos SWF/EXE, los loopers dependerán de los originales y podrían dejar de funcionar al mover el USB.\n\n¿Importar de todos modos?",
+            )
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if proceed != rfd::MessageDialogResult::Yes {
+            return None;
+        }
+    }
     Some((extract, copy))
 }
 
@@ -2347,6 +2375,26 @@ fn main() -> Result<(), slint::PlatformError> {
     let midi_transport = commands.clone();
     std::thread::spawn(move || midi::worker(midi_rx, midi_transport, midi_updates));
     std::thread::spawn(move || worker(rx, tx));
+    if let Some(path) = settings::portable_library() {
+        let result = if path.join("olooper.db").is_file() {
+            commands.send(Command::Open(path))
+        } else if !path.exists() {
+            match std::fs::create_dir(&path) {
+                Ok(()) => commands.send(Command::Create(path)),
+                Err(error) => {
+                    app.set_message(
+                        format!("No se pudo crear la biblioteca portable: {error}").into(),
+                    );
+                    Ok(())
+                }
+            }
+        } else {
+            commands.send(Command::Create(path))
+        };
+        if result.is_err() {
+            app.set_message("No se pudo iniciar la biblioteca portable.".into());
+        }
+    }
     if let Some(path) = settings::directory().map(|p| p.join("audio.json")) {
         match settings::read(&path) {
             Ok(Some(value)) => {
@@ -3395,6 +3443,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
+    startup::start(&app);
     let result = app.run();
     drop(timer);
     result

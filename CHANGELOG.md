@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.9.1 — Windows experimental
+
+- Add a per-user Windows x64 installer and a single-file portable launcher.
+- Add a dark, aligned Windows menu, a branded startup animation and a window icon;
+  release builds no longer open a console.
+- Allow new portable libraries to follow a changed root while preserving external
+  paths; refuse relocation when quarantine recovery is pending. Warn about
+  imports that depend on external SWF/EXE sources.
+- Windows GUI, physical audio/MIDI, Tablist network behavior and moving a USB
+  between machines require additional validation. Windows packages are unsigned.
+
 ## 0.9.0 — oLooper-R
 
 - Replace the former React/Tauri application with a native Slint interface, a
