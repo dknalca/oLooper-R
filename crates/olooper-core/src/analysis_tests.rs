@@ -66,6 +66,72 @@ fn accented_click_track(bpm: f64, rate: u32) -> LoopBuffer {
 }
 
 #[test]
+fn general_audio_handles_phase_reversal_and_different_sample_rates() {
+    let mut failures = Vec::new();
+    for rate in [8000, 22050, 44100, 48000] {
+        for bpm in [75.0, 87.5, 93.7, 100.0, 117.3, 120.0, 128.0] {
+            let mono = click_track(bpm, rate);
+            let stereo = LoopBuffer {
+                samples: mono.samples.iter().flat_map(|&x| [x, -x]).collect(),
+                channels: 2,
+                rate,
+            };
+            for buf in [&mono, &stereo] {
+                let result = estimate(buf);
+                if !result.as_ref().is_some_and(|e| (e.bpm - bpm).abs() <= 0.6) {
+                    failures.push((rate, bpm, buf.channels, result));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures: {failures:?}",
+        failures.len()
+    );
+}
+
+#[test]
+fn padded_loops_with_accents_keep_their_tempo() {
+    let mut failures = Vec::new();
+    for bpm in [78.0, 85.0, 93.7, 100.0, 115.0, 123.0, 128.0] {
+        for bars in [4, 8, 16] {
+            let mut buf = perfect_loop(bpm, bars, 8000, true);
+            buf.samples.resize(buf.samples.len() * 103 / 100, 0);
+            let result = estimate_loop(&buf);
+            if (result.bpm - bpm).abs() > 0.6 {
+                failures.push((bpm, bars, result));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn loops_with_late_snares_and_swing_keep_their_bar_count() {
+    let mut failures = Vec::new();
+    for bpm in [78.0, 87.5, 93.7, 105.0, 115.0, 128.0] {
+        for bars in [3, 4, 5, 8] {
+            let beat = 480000.0 / bpm;
+            let mut buf = perfect_loop(bpm, bars, 8000, false);
+            buf.samples.fill(0);
+            for n in 0..bars * 4 {
+                let start = (n as f64 * beat).round() as usize;
+                let snare = n % 2 == 1;
+                buf.samples[start + if snare { 120 } else { 0 }] =
+                    if snare { 28000 } else { 18000 };
+                buf.samples[start + (beat * 0.61) as usize] = 9000;
+            }
+            let result = estimate_loop(&buf);
+            if (result.bpm - bpm).abs() > 0.1 {
+                failures.push((bpm, bars, result));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn click_120bpm_estimated() {
     let est = estimate(&click_track(120.0, 44100)).expect("no estimate");
     assert!((est.bpm - 120.0).abs() < 1.0, "got {}", est.bpm);
@@ -189,6 +255,37 @@ fn loop_tempo_handles_small_timing_variations_and_offbeat_hits() {
     // The unfiltered correlation selected 124.9 BPM (four bars instead of three).
     let result = estimate_loop(&buf_from_mono(samples, rate));
     assert_eq!(result.bpm, bpm, "{result:?}");
+}
+
+#[test]
+fn small_export_padding_does_not_change_the_beat_tempo() {
+    let rate = 8000;
+    for (bpm, bars) in [(96.0, 1), (112.4, 4), (128.0, 3)] {
+        let mut buffer = perfect_loop(bpm, bars, rate, true);
+        let padding = buffer.samples.len() / 32;
+        buffer
+            .samples
+            .splice(..0, std::iter::repeat_n(0, padding / 2));
+        buffer
+            .samples
+            .resize(buffer.samples.len() + padding - padding / 2, 0);
+        let result = estimate_loop(&buffer);
+        assert!(
+            (result.bpm - bpm).abs() <= 0.4,
+            "{bpm} in {bars} bars: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn slow_loop_can_confirm_padding_with_a_repeat_below_the_tempo_search_range() {
+    let mut buffer = perfect_loop(37.8, 2, 8000, true);
+    buffer.samples.resize(buffer.samples.len() * 33 / 32, 0);
+    let result = estimate_loop(&buffer);
+    // The true period fits the search range, but a two-beat repeat is
+    // slower than its 20 BPM floor. It still carries rhythmic evidence.
+    // Display uses the double-time equivalent for a pulse this slow.
+    assert!((result.bpm - 75.6).abs() <= 0.4, "{result:?}");
 }
 
 #[test]
