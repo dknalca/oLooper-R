@@ -8,15 +8,17 @@
   conocidos de la interfaz, el núcleo y Tablist.
 - [Instrucciones para colaboradores y agentes](../AGENTS.md): arquitectura,
   pruebas y precauciones de seguridad y datos.
-- [Registro de versiones](../CHANGELOG.md): versión 0.9.1 y versiones históricas.
+- [Registro de versiones](../CHANGELOG.md): versión 0.9.2 y versiones históricas.
+- [Notas de oLooper-R 0.9.2](release-0.9.2.md): paquete macOS Universal 2 y límites.
 - [Notas de oLooper-R 0.9.1](release-0.9.1.md): descargas y límites de Windows.
 - [Licencia](../LICENSE): código del proyecto bajo MIT; el README enlaza las
   condiciones y atribución de Slint.
 
-La aplicación de escritorio usa Slint y Rust. Tablist necesita un auxiliar
-Wry con webview para App Check. La publicación 0.9.0 incluye Mac Intel;
-la 0.9.1 incluye Windows x64. Los dispositivos físicos requieren validación aparte. Consulta el
-README para distinguir la versión publicada de cambios locales no publicados.
+La aplicación de escritorio usa Slint y Rust. Tablist necesita un auxiliar Wry
+con webview para App Check. La publicación 0.9.2 incluye macOS Universal 2 y
+Windows x64 continúa en 0.9.1. Los dispositivos físicos requieren validación
+aparte. Consulta el README para distinguir la versión publicada de cambios
+locales no publicados.
 
 ## Registros históricos
 

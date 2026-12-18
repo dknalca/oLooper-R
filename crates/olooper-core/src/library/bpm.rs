@@ -34,6 +34,40 @@ fn identity(path: &str) -> Result<(u64, Option<std::time::SystemTime>), String> 
 }
 
 impl Library {
+    /// Use only prior analyzed tempos from this exact embedded container.
+    /// Manual/tagged BPMs and unrelated audio never become sequence evidence.
+    pub(super) fn refine_container_tempo(
+        &self,
+        id: i64,
+        source_type: &str,
+        source_hash: &str,
+        buffer: &crate::player::LoopBuffer,
+        estimate: &mut crate::analysis::BpmEstimate,
+    ) -> Result<(), String> {
+        if !matches!(source_type, "swf" | "exe") || source_hash.is_empty() || buffer.rate == 0 {
+            return Ok(());
+        }
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT bpm FROM tracks
+                 WHERE source_type=?1 AND source_hash=?2 AND id<?3
+                   AND bpm_source='analyzed' AND bpm IS NOT NULL
+                 ORDER BY id DESC LIMIT 5",
+            )
+            .map_err(|error| error.to_string())?;
+        let recent = statement
+            .query_map(rusqlite::params![source_type, source_hash, id], |row| {
+                row.get::<_, f64>(0)
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        let duration = buffer.frames() as f64 / f64::from(buffer.rate);
+        crate::analysis::refine_sequence(estimate, duration, &recent);
+        Ok(())
+    }
+
     /// Preview the complete canonical loop. Never persist a BPM, normalize tags,
     /// or alter the playing/practice region, including for embedded sources.
     pub fn analyze_bpm(&self, id: i64) -> Result<TempoSuggestion, String> {
@@ -126,9 +160,16 @@ impl Library {
         let estimate =
             super::estimate_with_context(&buffer, crate::analysis::TempoContext::PerfectLoop4_4);
         crate::check_cancelled()?;
-        let Some(estimate) = estimate else {
+        let Some(mut estimate) = estimate else {
             return Ok(BpmOutcome::NoEstimate);
         };
+        self.refine_container_tempo(
+            original.id,
+            &original.source_type,
+            &original.source_hash,
+            &buffer,
+            &mut estimate,
+        )?;
         let _guard = self.operations.lock.lock();
         crate::check_cancelled()?;
         self.commit_bpm_analysis(&original, original_identity, estimate)
@@ -168,6 +209,81 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sequence_refinement_uses_only_prior_analyzed_tracks_from_same_container() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = Library::open(root.path()).unwrap();
+        let history = [109.0, 116.0, 119.0, 119.0, 126.0];
+        for (index, bpm) in history.into_iter().enumerate() {
+            let id = super::super::tests::add_test_looper_track(
+                &lib,
+                root.path(),
+                &format!("prior-{index}"),
+                &format!("temporary-hash-{index}"),
+            );
+            lib.conn
+                .execute(
+                    "UPDATE tracks SET source_hash='container-hash', source_sound_id=?2
+                     WHERE id=?1",
+                    rusqlite::params![id, index as i32],
+                )
+                .unwrap();
+            lib.update_bpm(id, bpm, Some(0.35), false).unwrap();
+        }
+
+        let manual_id = super::super::tests::add_test_looper_track(
+            &lib,
+            root.path(),
+            "manual",
+            "temporary-manual-hash",
+        );
+        lib.conn
+            .execute(
+                "UPDATE tracks SET source_hash='container-hash', source_sound_id=5 WHERE id=?1",
+                [manual_id],
+            )
+            .unwrap();
+        lib.update_bpm(manual_id, 200.0, None, true).unwrap();
+        let other_hash = super::super::tests::add_test_looper_track(
+            &lib,
+            root.path(),
+            "other-hash",
+            "different-container",
+        );
+        lib.update_bpm(other_hash, 200.0, Some(0.35), false)
+            .unwrap();
+        let other_type = super::super::tests::add_test_looper_track(
+            &lib,
+            root.path(),
+            "other-type",
+            "temporary-type-hash",
+        );
+        lib.conn
+            .execute(
+                "UPDATE tracks SET source_type='exe', source_hash='container-hash',
+                 source_sound_id=6 WHERE id=?1",
+                [other_type],
+            )
+            .unwrap();
+        lib.update_bpm(other_type, 200.0, Some(0.35), false)
+            .unwrap();
+
+        let rate = 8000;
+        let frames = (240.0 * 32.0 / 130.0 * f64::from(rate)) as usize;
+        let buffer = crate::player::LoopBuffer {
+            samples: vec![0; frames],
+            rate,
+            channels: 1,
+        };
+        let mut estimate = crate::analysis::BpmEstimate {
+            bpm: 65.0,
+            confidence: 0.3,
+        };
+        lib.refine_container_tempo(i64::MAX, "swf", "container-hash", &buffer, &mut estimate)
+            .unwrap();
+        assert_eq!(estimate.bpm, 130.0);
+    }
 
     #[test]
     fn a_manual_confirmation_during_analysis_wins_even_without_a_timestamp_change() {

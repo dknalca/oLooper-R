@@ -33,6 +33,53 @@ fn buf_from_mono(samples: Vec<i16>, rate: u32) -> LoopBuffer {
     }
 }
 
+#[test]
+fn refine_sequence_uses_a_stable_container_tempo_without_forcing_other_audio() {
+    let history = [126.0, 119.0, 119.0, 116.0, 109.0];
+    let mut estimate = BpmEstimate {
+        bpm: 65.0,
+        confidence: 0.3,
+    };
+    refine_sequence(&mut estimate, 240.0 * 32.0 / 130.0, &history);
+    assert_eq!(estimate.bpm, 130.0);
+    assert!(estimate.confidence <= 0.3);
+
+    let mut unrelated = BpmEstimate {
+        bpm: 65.0,
+        confidence: 0.3,
+    };
+    refine_sequence(
+        &mut unrelated,
+        240.0 * 32.0 / 130.0,
+        &[90.0, 130.0, 80.0, 125.0, 75.0],
+    );
+    assert_eq!(unrelated.bpm, 65.0);
+}
+
+#[test]
+fn refine_sequence_corrects_only_weak_outliers_that_fit_common_phrases() {
+    let history = [98.0, 98.0, 96.0, 96.0, 95.0];
+    for (bpm, confidence, duration) in
+        [(125.0, 0.26, 19.2), (225.0, 0.25, 38.4), (66.7, 0.31, 57.6)]
+    {
+        let mut estimate = BpmEstimate { bpm, confidence };
+        refine_sequence(&mut estimate, duration, &history);
+        assert_eq!(estimate.bpm, 100.0, "{bpm}: {estimate:?}");
+        assert!(estimate.confidence <= 0.3);
+    }
+
+    for (bpm, confidence, duration, recent) in [
+        (125.0, 0.48, 19.2, history),
+        (125.0, 0.26, 18.0, history),
+        (100.0, 0.26, 19.2, history),
+    ] {
+        let mut estimate = BpmEstimate { bpm, confidence };
+        refine_sequence(&mut estimate, duration, &recent);
+        assert_eq!(estimate.bpm, bpm);
+        assert_eq!(estimate.confidence, confidence);
+    }
+}
+
 /// Impulse train at `bpm`: one full-scale sample per beat, 8 s long.
 fn click_track(bpm: f64, rate: u32) -> LoopBuffer {
     let period = (60.0 * rate as f64 / bpm).round() as usize;

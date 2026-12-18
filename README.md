@@ -15,10 +15,12 @@ Prototipo de reproductor y biblioteca de loops con interfaz nativa Slint y núcl
 
 ## Descarga
 
+- [oLooper-R 0.9.2 para macOS Intel y Apple Silicon](https://github.com/dknalca/oLooper-R/releases/tag/v0.9.2):
+  paquete Universal 2, sin firmar ni notarizar; requiere macOS 11 o posterior.
 - [oLooper-R 0.9.1 para Windows x64](https://github.com/dknalca/oLooper-R/releases/tag/v0.9.1):
   instalador por usuario o portable de un solo ejecutable.
 - [oLooper-R 0.9.0 para Mac Intel](https://github.com/dknalca/oLooper-R/releases/tag/v0.9.0):
-  requiere macOS 11 o posterior. No hay paquete macOS 0.9.1.
+  requiere macOS 11 o posterior.
 
 Las versiones son experimentales y no están firmadas; macOS tampoco está
 notarizada. Windows puede mostrar un aviso de SmartScreen. Tablist requiere

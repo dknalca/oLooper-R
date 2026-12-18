@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 #[path = "analysis_loop.rs"]
 mod loop_tempo;
+pub(crate) use loop_tempo::refine_sequence;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TempoContext {

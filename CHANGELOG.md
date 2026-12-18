@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.9.2 — macOS Universal 2
+
+- Refine weak automatic BPM estimates with analyzed tempo history from the same
+  embedded SWF/EXE container; manual BPMs and unrelated sources remain untouched.
+- Prefer the supported two-bar reading over a one-bar octave when the rhythm is
+  ambiguous, while keeping the confidence capped.
+- Build an unsigned, unnotarized macOS Universal 2 package for Intel and Apple
+  Silicon. Windows and physical MIDI/audio still require separate validation.
+
 ## 0.9.1 — Windows experimental
 
 - Add a per-user Windows x64 installer and a single-file portable launcher.

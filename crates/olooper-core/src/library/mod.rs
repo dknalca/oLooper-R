@@ -2854,7 +2854,26 @@ impl Library {
                                 // account for it before any fallible BPM update.
                                 added += 1;
                                 track_ids.push(id);
-                                if let Some(estimate) = item.estimate {
+                                if let Some(mut estimate) = item.estimate {
+                                    self.refine_container_tempo(
+                                        id,
+                                        source_type,
+                                        source_hash,
+                                        &item.buffer,
+                                        &mut estimate,
+                                    )
+                                    .map_err(|error| {
+                                        (
+                                            make_partial(
+                                                &looper,
+                                                added,
+                                                already_there,
+                                                failed.clone(),
+                                                track_ids.clone(),
+                                            ),
+                                            error,
+                                        )
+                                    })?;
                                     self.update_bpm(
                                         id,
                                         estimate.bpm,

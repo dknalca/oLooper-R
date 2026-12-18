@@ -7,6 +7,22 @@
 - Relacionado: specs 010 (biblioteca), 020 (SWF), 095 (importación), 130 (Serato),
   190 (Tap tempo) y 200 (hardening).
 
+## Seguimiento 0.9.2 — contexto de secuencia
+
+- `analysis_loop::refine_sequence` puede ajustar una estimación débil usando solo
+  las cinco pistas analizadas anteriores del mismo SWF/EXE. Exige BPM preferentes,
+  una tendencia estable y una coincidencia de duración con frases comunes; no
+  considera BPM manuales ni otras fuentes. La confianza resultante nunca supera
+  0,30.
+- Una candidata de un compás recibe una penalización al competir con la candidata
+  rítmicamente respaldada de dos compases de su misma familia de octava. La
+  confianza familiar sigue limitada por la ambigüedad mitad/doble.
+- La prueba de persistencia verifica aislamiento por hash/tipo, orden previo y
+  procedencia analizada. Las pruebas sintéticas cubren vecinos estables,
+  contenedores no relacionados y estimaciones que deben permanecer intactas.
+- Esto no sustituye la validación con una colección real de SWF/EXE ni resuelve
+  la ambigüedad de octava en audio que carece de golpes discriminantes.
+
 ## 1. Petición y objetivo
 
 El detector actual funciona mal con algunos loops. Son fragmentos preparados

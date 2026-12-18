@@ -1,12 +1,14 @@
 //! Musical duration supplies the tempo candidates; onset periodicity ranks them.
 //! Scratch space and correlation work are bounded independently of track length.
 
-use super::{BpmEstimate, DISPLAY_MAX_BPM, DISPLAY_MIN_BPM};
+use super::BpmEstimate;
 use crate::audio::{LoopBuffer, MAX_DURATION_MS};
 use std::collections::BTreeMap;
 
 const MIN_BPM: f64 = 20.0;
 const MAX_BPM: f64 = 300.0;
+const PREFERRED_MIN_BPM: f64 = 59.0;
+const PREFERRED_MAX_BPM: f64 = 175.0;
 const ENVELOPE_HZ: u32 = 200;
 const WINDOW_SECONDS: usize = 16;
 // A small prior for ordinary 1/2/4/8/... bar phrases, not a confidence boost.
@@ -153,17 +155,88 @@ fn support_at(scores: &[f64], lag: f64) -> f64 {
 }
 
 fn preferred(bpm: f64) -> bool {
-    (DISPLAY_MIN_BPM..=DISPLAY_MAX_BPM).contains(&bpm)
+    (PREFERRED_MIN_BPM..=PREFERRED_MAX_BPM).contains(&bpm)
+}
+
+/// Refine a weak loop estimate against an established tempo trend from the
+/// same container. Callers must provide only prior, analyzed tracks.
+pub(crate) fn refine_sequence(estimate: &mut BpmEstimate, duration: f64, recent: &[f64]) {
+    if estimate.confidence > 0.49
+        || recent.len() != 5
+        || !duration.is_finite()
+        || duration <= 0.0
+        || duration > MAX_DURATION_MS as f64 / 1000.0
+        || !recent.iter().copied().all(preferred)
+        || recent
+            .windows(2)
+            .any(|w| !(0.90..=1.15).contains(&(w[0] / w[1])))
+        || recent[0] < recent[4]
+    {
+        return;
+    }
+    let relative = estimate.bpm / recent[0];
+    let near_octave = (relative * 2.0 - 1.0).abs() <= 0.12 || (relative / 2.0 - 1.0).abs() <= 0.12;
+    if estimate.confidence <= 0.33 && !near_octave && !(0.75..=1.25).contains(&relative) {
+        let expected = recent[0] * duration / 240.0;
+        let first = (expected * 0.92).ceil() as usize;
+        let last = (expected * 1.08).floor() as usize;
+        let mut alternatives = (first.max(1)..=last)
+            .filter(|&bars| {
+                bars.is_power_of_two() || (bars.is_multiple_of(3) && (bars / 3).is_power_of_two())
+            })
+            .map(|bars| bars as f64 * 240.0 / duration)
+            .filter(|&bpm| preferred(bpm));
+        if let (Some(bpm), None) = (alternatives.next(), alternatives.next()) {
+            estimate.bpm = (bpm * 10.0).round() / 10.0;
+            estimate.confidence = estimate.confidence.min(0.30);
+            return;
+        }
+    }
+    if !preferred(estimate.bpm) || (0.75..=1.30).contains(&relative) {
+        return;
+    }
+    for ratio in [2.0, 0.5, 2.0 / 3.0, 0.75] {
+        let target = estimate.bpm * ratio;
+        let bars = (target * duration / 240.0).round();
+        let bpm = bars * 240.0 / duration;
+        let octave = ratio == 2.0 || ratio == 0.5;
+        let tolerance = if octave { 0.12 } else { 0.04 };
+        if preferred(bpm)
+            && (bpm / target - 1.0).abs() <= 0.002
+            && (bpm / recent[0] - 1.0).abs() <= tolerance
+            && (octave || estimate.confidence <= 0.30)
+        {
+            estimate.bpm = (bpm * 10.0).round() / 10.0;
+            estimate.confidence = estimate.confidence.min(0.30);
+            return;
+        }
+    }
 }
 
 fn choose_representative(candidates: &[Candidate]) -> Candidate {
     let has_preferred = candidates.iter().any(|candidate| preferred(candidate.bpm));
+    // When a one-bar candidate competes with a supported two-bar octave, use
+    // the faster reading as the conservative default. A one-bar slow loop is
+    // inherently ambiguous from duration and attacks alone; container context
+    // may still refine it later. The family confidence remains ambiguity-capped.
+    let score = |candidate: &Candidate| {
+        let short_phrase_penalty = if candidate.bars <= usize::MAX / 2
+            && candidates.iter().any(|other| {
+                other.bars == candidate.bars.saturating_mul(2)
+                    && other.support >= MIN_RHYTHM_SUPPORT
+            }) {
+            0.50
+        } else {
+            0.0
+        };
+        candidate.support - short_phrase_penalty
+    };
     *candidates
         .iter()
         .filter(|candidate| !has_preferred || preferred(candidate.bpm))
         .max_by(|left, right| {
-            left.support
-                .total_cmp(&right.support)
+            score(left)
+                .total_cmp(&score(right))
                 .then_with(|| {
                     (right.bpm / 100.0)
                         .ln()
