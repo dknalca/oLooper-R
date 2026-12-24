@@ -33,53 +33,6 @@ fn buf_from_mono(samples: Vec<i16>, rate: u32) -> LoopBuffer {
     }
 }
 
-#[test]
-fn refine_sequence_uses_a_stable_container_tempo_without_forcing_other_audio() {
-    let history = [126.0, 119.0, 119.0, 116.0, 109.0];
-    let mut estimate = BpmEstimate {
-        bpm: 65.0,
-        confidence: 0.3,
-    };
-    refine_sequence(&mut estimate, 240.0 * 32.0 / 130.0, &history);
-    assert_eq!(estimate.bpm, 130.0);
-    assert!(estimate.confidence <= 0.3);
-
-    let mut unrelated = BpmEstimate {
-        bpm: 65.0,
-        confidence: 0.3,
-    };
-    refine_sequence(
-        &mut unrelated,
-        240.0 * 32.0 / 130.0,
-        &[90.0, 130.0, 80.0, 125.0, 75.0],
-    );
-    assert_eq!(unrelated.bpm, 65.0);
-}
-
-#[test]
-fn refine_sequence_corrects_only_weak_outliers_that_fit_common_phrases() {
-    let history = [98.0, 98.0, 96.0, 96.0, 95.0];
-    for (bpm, confidence, duration) in
-        [(125.0, 0.26, 19.2), (225.0, 0.25, 38.4), (66.7, 0.31, 57.6)]
-    {
-        let mut estimate = BpmEstimate { bpm, confidence };
-        refine_sequence(&mut estimate, duration, &history);
-        assert_eq!(estimate.bpm, 100.0, "{bpm}: {estimate:?}");
-        assert!(estimate.confidence <= 0.3);
-    }
-
-    for (bpm, confidence, duration, recent) in [
-        (125.0, 0.48, 19.2, history),
-        (125.0, 0.26, 18.0, history),
-        (100.0, 0.26, 19.2, history),
-    ] {
-        let mut estimate = BpmEstimate { bpm, confidence };
-        refine_sequence(&mut estimate, duration, &recent);
-        assert_eq!(estimate.bpm, bpm);
-        assert_eq!(estimate.confidence, confidence);
-    }
-}
-
 /// Impulse train at `bpm`: one full-scale sample per beat, 8 s long.
 fn click_track(bpm: f64, rate: u32) -> LoopBuffer {
     let period = (60.0 * rate as f64 / bpm).round() as usize;
@@ -267,6 +220,38 @@ fn stereo_duration_and_opposite_channel_polarity_preserve_loop_tempo() {
 }
 
 #[test]
+fn export_padding_does_not_slow_a_repeating_beat() {
+    for (bpm, bars) in [(96., 1), (112.4, 4), (128., 3)] {
+        let mut buf = perfect_loop(bpm, bars, 8000, true);
+        let padding = buf.frames() / 64;
+        buf.samples.splice(..0, std::iter::repeat_n(0, padding));
+        buf.samples.extend(std::iter::repeat_n(0, padding));
+        let result = estimate_loop(&buf);
+        assert!((result.bpm - bpm).abs() <= 0.4, "{bpm}: {result:?}");
+    }
+}
+
+#[test]
+fn syncopated_eighth_notes_and_fast_quarters_choose_different_octaves() {
+    for bpm in [120., 122., 130., 144., 160.] {
+        let mut buf = perfect_loop(bpm, 8, 12000, true);
+        assert_eq!(estimate_loop(&buf).bpm, bpm);
+        buf.samples.fill(0);
+        let step = 720000.0 / bpm;
+        for n in 0..32 {
+            let start = (n as f64 * step).round() as usize;
+            buf.samples[start] = if n % 8 == 0 { 30000 } else { 9000 };
+            if matches!(n % 8, 3 | 6) {
+                buf.samples[start + (step / 2.).round() as usize] = 25000;
+            }
+        }
+        let result = estimate_loop(&buf);
+        assert_eq!(result.bpm, bpm / 2., "{result:?}");
+        assert!(result.confidence <= 0.49);
+    }
+}
+
+#[test]
 fn plain_quarter_notes_keep_octave_ambiguity_visible() {
     let result = estimate_loop(&perfect_loop(100.0, 4, 44100, false));
     assert_eq!(result.bpm, 100.0);
@@ -305,7 +290,7 @@ fn loop_mode_rejects_invalid_silent_and_oversized_duration_inputs() {
             rate: 8000,
         },
         LoopBuffer {
-            samples: vec![100; 901],
+            samples: vec![100; (crate::audio::MAX_DURATION_MS / 1000 + 1) as usize],
             channels: 1,
             rate: 1,
         },

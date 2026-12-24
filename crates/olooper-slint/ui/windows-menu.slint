@@ -10,12 +10,16 @@
                     width: 110px; height: 28px; vertical-stretch: 0;
                     Action { text: "Archivo"; width: parent.width; clicked => { file-menu.show(); } }
                     file-menu := PopupWindow {
-                        x: 0; y: parent.height; width: 210px; height: 140px;
+                        x: 0; y: parent.height; width: 240px; height: 268px;
                         Rectangle {
                             background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 6px;
                             VerticalBox {
                                 padding: 5px; spacing: 4px;
-                                Action { text: "Abrir biblioteca…"; left-aligned: true; clicked => { file-menu.close(); root.choose-library(); } }
+                                Action { text: "Abrir biblioteca…"; left-aligned: true; enabled: !root.importing; clicked => { file-menu.close(); root.choose-library(); } }
+                                Action { text: "Crear biblioteca…"; left-aligned: true; enabled: !root.importing; clicked => { file-menu.close(); root.create-library(); } }
+                                Action { text: "Buscar pistas…"; left-aligned: true; enabled: root.library-open && !root.importing; clicked => { file-menu.close(); root.focus-search(); } }
+                                Action { text: "Reanalizar BPM de la biblioteca…"; left-aligned: true; enabled: root.library-open && !root.importing; clicked => { file-menu.close(); root.reanalyze-library(); } }
+                                Action { text: "Ver informe de BPM…"; left-aligned: true; clicked => { file-menu.close(); root.show-bpm-report(); } }
                                 Action { text: "Importar archivos…"; left-aligned: true; enabled: root.library-open && !root.importing; clicked => { file-menu.close(); root.import-files(); } }
                                 Action { text: "Importar carpeta…"; left-aligned: true; enabled: root.library-open && !root.importing; clicked => { file-menu.close(); root.import-folder(); } }
                                 Action { text: "Cancelar importación"; left-aligned: true; enabled: root.import-cancelable; clicked => { file-menu.close(); root.cancel-import(); } }

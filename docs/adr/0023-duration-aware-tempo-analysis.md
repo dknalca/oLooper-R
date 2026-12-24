@@ -24,7 +24,27 @@ the number of bars and half/double-time interpretation remain ambiguous.
 - Rank octave families using centered channel-energy onset correlation in at
   most three sixteen-second windows. A small conventional-phrase prior is not
   confidence evidence. Keep ambiguous estimates reviewable; prefer an octave
-  representative within 65–150 when available.
+  representative within 59–175 for loops when available.
+- After 0.9.2, use spectral flux in the same bounded windows to disambiguate
+  attack timing and compare bar repeats before accepting half-time. Keep the
+  duration grid unless a nearby peak within 4% has repeat evidence, allowing
+  small export padding. This adds FFT work per channel but no external runtime
+  or persisted analysis data. See spec 260 for the calibration and its limits.
+- Allow the existing phase-independent 4/4 drum template a small, thresholded
+  contribution when ranking bar-count families, without counting that bonus as
+  confidence. Unusual rhythms and missing bands need not match this template;
+  real-world improvement remains unproven (spec 260).
+- Remove prior-track sequence refinement for import and reanalysis: track order
+  is not a valid general tempo prior. In a close related-family contest only,
+  require agreement from beat tracking of both ordinary and median-masked
+  percussive spectral flux. These views share a tracker and are not independent
+  algorithms; the biased tracker does not create tempo candidates. Processing
+  remains cancellable and bounded to three 16-second windows, one spectrogram
+  at a time. Measurements and remaining uncertainty are recorded in spec 260.
+- The Intel recovery build restores batch reanalysis and missing-file handling
+  alongside the experimental octave vote. Neither import order nor other
+  tracks are tempo priors. An octave changed by that vote is capped at 0.49
+  confidence. This remains a test build, not a calibrated release.
 - Reanalysis is an explicitly admitted, cancellable job on a separate connection
   owned by the captured library root. Permit one job globally, up to 100,000
   snapshot IDs, sequential decode and bounded error reports.

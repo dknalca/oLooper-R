@@ -22,7 +22,7 @@ ready to practice immediately with the same player/waveform as extractions.
 ## Supported inputs
 
 - Audio decoded by the bundled rodio/Symphonia codecs (including WAV, MP3,
-  FLAC, OGG, AAC, and M4A). Max 512 MiB per file and 15 min duration.
+  FLAC, OGG, AAC, and M4A). Max 512 MiB per file and 16 min duration.
 
 ## Outputs
 

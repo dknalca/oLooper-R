@@ -24,6 +24,8 @@ const TAG_SOUND_STREAM_HEAD2: u16 = 45;
 /// `DefineSound` format id for MP3.
 pub const FORMAT_MP3: u8 = 2;
 pub const FORMAT_ADPCM: u8 = 1;
+const FORMAT_UNCOMPRESSED_NATIVE: u8 = 0;
+const FORMAT_UNCOMPRESSED_LE: u8 = 3;
 /// Highest SWF version we accept.
 pub(crate) const MAX_VERSION: u8 = 40;
 
@@ -274,10 +276,13 @@ fn mp3_frame_start(data: &[u8]) -> Option<usize> {
 }
 
 fn wav_from_adpcm(payload: &[u8], flags: u8, sample_count: u32) -> Option<Vec<u8>> {
-    if payload.is_empty() || sample_count == 0 || sample_count > 15 * 60 * 44_100 {
+    if payload.is_empty()
+        || sample_count == 0
+        || u64::from(sample_count) > crate::audio::MAX_DURATION_MS * 44_100 / 1000
+    {
         return None;
     }
-    let rate = match (flags >> 2) & 0x03 {
+    let rate: u32 = match (flags >> 2) & 0x03 {
         0 => 5_512,
         1 => 11_025,
         2 => 22_050,
@@ -368,6 +373,64 @@ fn wav_from_adpcm(payload: &[u8], flags: u8, sample_count: u32) -> Option<Vec<u8
     Some(wav)
 }
 
+fn wav_from_pcm(payload: &[u8], flags: u8, sample_count: u32, format: u8) -> Option<Vec<u8>> {
+    let rate: u32 = match (flags >> 2) & 0x03 {
+        0 => 5_512,
+        1 => 11_025,
+        2 => 22_050,
+        _ => 44_100,
+    };
+    let channels = if flags & 0x01 != 0 { 2usize } else { 1 };
+    let bytes_per_sample = if flags & 0x02 != 0 { 2usize } else { 1 };
+    if sample_count == 0
+        || u64::from(sample_count) > u64::from(rate) * crate::audio::MAX_DURATION_MS / 1000
+    {
+        return None;
+    }
+    let expected = (sample_count as usize)
+        .checked_mul(channels)?
+        .checked_mul(bytes_per_sample)?;
+    if payload.len() != expected {
+        return None;
+    }
+    let output_samples = (sample_count as usize).checked_mul(channels)?;
+    let pcm_bytes = output_samples.checked_mul(2)?;
+    let mut pcm = Vec::with_capacity(pcm_bytes);
+    if bytes_per_sample == 1 {
+        for &sample in payload {
+            let signed = (i16::from(sample) - 128) << 8;
+            pcm.extend_from_slice(&signed.to_le_bytes());
+        }
+    } else {
+        for bytes in payload.chunks_exact(2) {
+            let raw = [bytes[0], bytes[1]];
+            let sample = if format == FORMAT_UNCOMPRESSED_NATIVE {
+                i16::from_ne_bytes(raw)
+            } else {
+                i16::from_le_bytes(raw)
+            };
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    let byte_rate = rate.checked_mul(channels as u32)?.checked_mul(2)?;
+    let pcm_len = u32::try_from(pcm.len()).ok()?;
+    let mut wav = Vec::with_capacity(44usize.checked_add(pcm.len())?);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&36u32.checked_add(pcm_len)?.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&(channels as u16).to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&((channels * 2) as u16).to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&pcm_len.to_le_bytes());
+    wav.extend_from_slice(&pcm);
+    Some(wav)
+}
+
 fn parse_define_sound(tag: &[u8], remaining: usize) -> Result<Sound, SkippedSound> {
     let bad = |reason: &'static str| SkippedSound {
         id: tag.first().copied().unwrap_or(0) as u16
@@ -381,7 +444,11 @@ fn parse_define_sound(tag: &[u8], remaining: usize) -> Result<Sound, SkippedSoun
     let id = u16::from_le_bytes([tag[0], tag[1]]);
     let format = tag[2] >> 4;
     let sample_count = u32::from_le_bytes([tag[3], tag[4], tag[5], tag[6]]);
-    if format != FORMAT_MP3 && format != FORMAT_ADPCM {
+    if format != FORMAT_MP3
+        && format != FORMAT_ADPCM
+        && format != FORMAT_UNCOMPRESSED_NATIVE
+        && format != FORMAT_UNCOMPRESSED_LE
+    {
         return Err(SkippedSound {
             id,
             format,
@@ -404,6 +471,37 @@ fn parse_define_sound(tag: &[u8], remaining: usize) -> Result<Sound, SkippedSoun
                 format,
                 reason: "malformed or oversized ADPCM sound",
             });
+        };
+        return Ok(Sound {
+            id,
+            format,
+            codec: "wav".to_string(),
+            sample_count,
+            seek_samples: 0,
+            trimmed_leading: 0,
+            frames,
+        });
+    }
+    if format == FORMAT_UNCOMPRESSED_NATIVE || format == FORMAT_UNCOMPRESSED_LE {
+        let flags = tag[2];
+        let rate = match (flags >> 2) & 0x03 {
+            0 => 5_512usize,
+            1 => 11_025,
+            2 => 22_050,
+            _ => 44_100,
+        };
+        let channels = if flags & 0x01 != 0 { 2usize } else { 1 };
+        let output_bytes = (sample_count as usize)
+            .checked_mul(channels)
+            .and_then(|samples| samples.checked_mul(2))
+            .and_then(|bytes| bytes.checked_add(44));
+        if u64::from(sample_count) > rate as u64 * crate::audio::MAX_DURATION_MS / 1000
+            || output_bytes.is_none_or(|bytes| bytes > remaining)
+        {
+            return Err(bad("uncompressed sound exceeds the audio budget"));
+        }
+        let Some(frames) = wav_from_pcm(&tag[7..], flags, sample_count, format) else {
+            return Err(bad("malformed uncompressed sound"));
         };
         return Ok(Sound {
             id,
@@ -446,19 +544,72 @@ fn parse_define_sound(tag: &[u8], remaining: usize) -> Result<Sound, SkippedSoun
 
 struct StreamSound {
     id: u16,
+    format: u8,
+    flags: u8,
     sample_count: u32,
     seek_samples: i16,
     frames: Vec<u8>,
+    saw_block: bool,
+    malformed: bool,
 }
 
-fn finish_stream(stream: StreamSound, sounds: &mut Vec<Sound>, skipped: &mut Vec<SkippedSound>) {
+fn finish_stream(
+    stream: StreamSound,
+    sounds: &mut Vec<Sound>,
+    skipped: &mut Vec<SkippedSound>,
+    audio_budget: usize,
+    retained_bytes: &mut usize,
+) -> Result<(), SwfError> {
+    // Some timelines declare a stream without placing any audio blocks.
+    // Keep its ID reserved, but don't report a missing track.
+    if !stream.saw_block {
+        return Ok(());
+    }
+    if stream.malformed {
+        skipped.push(SkippedSound {
+            id: stream.id,
+            format: stream.format,
+            reason: "malformed streaming sound block",
+        });
+        return Ok(());
+    }
     if stream.frames.is_empty() {
         skipped.push(SkippedSound {
             id: stream.id,
-            format: FORMAT_MP3,
-            reason: "MP3 stream contains no frame sync",
+            format: stream.format,
+            reason: "streaming sound contains no decodable audio frames",
         });
-        return;
+        return Ok(());
+    }
+    if stream.format == FORMAT_UNCOMPRESSED_NATIVE || stream.format == FORMAT_UNCOMPRESSED_LE {
+        let Some(frames) = wav_from_pcm(
+            &stream.frames,
+            stream.flags,
+            stream.sample_count,
+            stream.format,
+        ) else {
+            skipped.push(SkippedSound {
+                id: stream.id,
+                format: stream.format,
+                reason: "malformed or oversized uncompressed streaming sound",
+            });
+            return Ok(());
+        };
+        let retained_without_stream = retained_bytes.saturating_sub(stream.frames.len());
+        if retained_without_stream.saturating_add(frames.len()) > audio_budget {
+            return Err(SwfError::ResourceLimit);
+        }
+        *retained_bytes = retained_without_stream + frames.len();
+        sounds.push(Sound {
+            id: stream.id,
+            format: stream.format,
+            codec: "wav".to_string(),
+            sample_count: stream.sample_count,
+            seek_samples: 0,
+            trimmed_leading: 0,
+            frames,
+        });
+        return Ok(());
     }
     sounds.push(Sound {
         id: stream.id,
@@ -469,6 +620,7 @@ fn finish_stream(stream: StreamSound, sounds: &mut Vec<Sound>, skipped: &mut Vec
         trimmed_leading: 0,
         frames: stream.frames,
     });
+    Ok(())
 }
 
 /// Parse a SWF file image, extracting MP3 `DefineSound`s in file order.
@@ -595,7 +747,13 @@ fn parse_body(version: u8, body: &[u8], mode: ParseMode) -> Result<SwfSounds, Sw
             }
             TAG_SOUND_STREAM_HEAD | TAG_SOUND_STREAM_HEAD2 => {
                 if let Some(previous) = stream.take() {
-                    finish_stream(previous, &mut sounds, &mut skipped);
+                    finish_stream(
+                        previous,
+                        &mut sounds,
+                        &mut skipped,
+                        audio_budget,
+                        &mut retained_bytes,
+                    )?;
                 }
                 // StreamSoundCompression is the upper nibble of byte 1.
                 let format = tag.get(1).copied().unwrap_or(0) >> 4;
@@ -604,9 +762,27 @@ fn parse_body(version: u8, body: &[u8], mode: ParseMode) -> Result<SwfSounds, Sw
                 } else if format == FORMAT_MP3 && tag.len() >= 6 {
                     stream = Some(StreamSound {
                         id: next_stream_id,
+                        format,
+                        flags: tag[1],
                         sample_count: 0,
                         seek_samples: i16::from_le_bytes([tag[4], tag[5]]),
                         frames: Vec::new(),
+                        saw_block: false,
+                        malformed: false,
+                    });
+                    next_stream_id = next_stream_id.wrapping_add(1);
+                } else if (format == FORMAT_UNCOMPRESSED_NATIVE || format == FORMAT_UNCOMPRESSED_LE)
+                    && tag.len() >= 4
+                {
+                    stream = Some(StreamSound {
+                        id: next_stream_id,
+                        format,
+                        flags: tag[1],
+                        sample_count: 0,
+                        seek_samples: 0,
+                        frames: Vec::new(),
+                        saw_block: false,
+                        malformed: false,
                     });
                     next_stream_id = next_stream_id.wrapping_add(1);
                 } else {
@@ -620,9 +796,10 @@ fn parse_body(version: u8, body: &[u8], mode: ParseMode) -> Result<SwfSounds, Sw
             }
             TAG_SOUND_STREAM_BLOCK => {
                 if let Some(active) = stream.as_mut() {
-                    // MP3 blocks start with sample count and seek samples; the
-                    // remaining bytes are one or more MPEG frames.
-                    if tag.len() >= 4 {
+                    active.saw_block = true;
+                    if active.format == FORMAT_MP3 && tag.len() >= 4 {
+                        // MP3 blocks start with sample count and seek samples;
+                        // the remaining bytes are one or more MPEG frames.
                         active.sample_count = active
                             .sample_count
                             .saturating_add(u16::from_le_bytes([tag[0], tag[1]]) as u32);
@@ -635,6 +812,25 @@ fn parse_body(version: u8, body: &[u8], mode: ParseMode) -> Result<SwfSounds, Sw
                             retained_bytes += added;
                             active.frames.extend_from_slice(&payload[start..]);
                         }
+                    } else if active.format == FORMAT_MP3 {
+                        active.malformed = true;
+                    } else {
+                        let channels = if active.flags & 1 != 0 { 2usize } else { 1 };
+                        let bytes_per_sample = if active.flags & 2 != 0 { 2usize } else { 1 };
+                        let frame_bytes = channels * bytes_per_sample;
+                        if tag.is_empty() || tag.len() % frame_bytes != 0 {
+                            active.malformed = true;
+                        } else {
+                            active.sample_count = active
+                                .sample_count
+                                .saturating_add((tag.len() / frame_bytes) as u32);
+                            let added = tag.len();
+                            if retained_bytes.saturating_add(added) > audio_budget {
+                                return Err(SwfError::ResourceLimit);
+                            }
+                            retained_bytes += added;
+                            active.frames.extend_from_slice(tag);
+                        }
                     }
                 }
             }
@@ -646,7 +842,13 @@ fn parse_body(version: u8, body: &[u8], mode: ParseMode) -> Result<SwfSounds, Sw
         return Err(SwfError::TagOverrun);
     }
     if let Some(stream) = stream {
-        finish_stream(stream, &mut sounds, &mut skipped);
+        finish_stream(
+            stream,
+            &mut sounds,
+            &mut skipped,
+            audio_budget,
+            &mut retained_bytes,
+        )?;
     }
     // Keep a bounded set of the largest candidates, then select the largest
     // one that can actually be decoded. A marker-valid but truncated JPEG must

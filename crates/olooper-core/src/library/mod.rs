@@ -786,6 +786,118 @@ impl Library {
         }
     }
 
+    /// Restore a user-selected backup without replacing an existing file or
+    /// changing the track ID, playlist membership or practice settings.
+    pub fn restore_missing_audio(&self, id: i64, replacement: &Path) -> Result<(), String> {
+        self.restore_missing_file(id, replacement, false)
+    }
+
+    /// Restore a looper's original container, including for extracted tracks.
+    pub fn restore_missing_source(&self, id: i64, replacement: &Path) -> Result<(), String> {
+        self.restore_missing_file(id, replacement, true)
+    }
+
+    fn restore_missing_file(
+        &self,
+        id: i64,
+        replacement: &Path,
+        source: bool,
+    ) -> Result<(), String> {
+        let _guard = self.operations.lock.lock();
+        let track = self.get_track(id)?.ok_or("track no longer exists")?;
+        if source && !matches!(track.source_type.as_str(), "swf" | "exe") {
+            return Err("this track has no SWF/EXE source".into());
+        }
+        let container = source || track.audio_storage == "embedded";
+        let destination = Path::new(if source {
+            &track.source_path
+        } else {
+            &track.file_path
+        });
+        match std::fs::symlink_metadata(destination) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot inspect original path: {error}")),
+            Ok(_) => return Err("the original path is already occupied".into()),
+        }
+        let replacement = replacement
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let chosen_extension = replacement.extension().and_then(|value| value.to_str());
+        let original_extension = destination.extension().and_then(|value| value.to_str());
+        if !matches!((chosen_extension, original_extension), (Some(chosen), Some(original)) if chosen.eq_ignore_ascii_case(original))
+        {
+            return Err("the replacement must have the same file extension".into());
+        }
+        let bytes = crate::bounded_io::read(&replacement, 512 * 1024 * 1024)?;
+        if container {
+            if sha256_hex(&bytes) != track.source_hash {
+                return Err("this SWF/EXE is not the original looper".into());
+            }
+            if !track.source_managed {
+                let path = replacement.to_str().ok_or("invalid replacement path")?;
+                self.conn.execute(
+                    "UPDATE tracks SET
+                       file_path=CASE WHEN audio_storage='embedded' AND file_path=?3 THEN ?1 ELSE file_path END,
+                       source_path=?1, updated_at=?2
+                     WHERE source_type IN ('swf','exe') AND source_hash=?4 AND source_managed=0
+                       AND (source_path=?3 OR (audio_storage='embedded' AND file_path=?3))",
+                    rusqlite::params![path, now_secs(), destination.to_str().ok_or("invalid original path")?, track.source_hash],
+                )
+                    .map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+        } else {
+            let decoded = crate::decode::decode_bytes(&bytes)?;
+            // Old catalog rows may not store a frame count. A small duration
+            // tolerance covers encoder padding and legacy millisecond rounding.
+            if i64::from(decoded.rate) != track.sample_rate
+                || i64::from(decoded.channels) != track.channels
+                || decoded
+                    .duration_ms()
+                    .abs_diff(track.duration_ms.max(0) as u64)
+                    > 50
+            {
+                return Err(
+                    "the replacement audio does not match the stored duration or format".into(),
+                );
+            }
+        }
+        // The parent may have been deleted. Recreate only normal components
+        // under the resolved library root and never traverse directory symlinks.
+        let root = self
+            .root
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let relative = destination
+            .strip_prefix(&root)
+            .or_else(|_| destination.strip_prefix(&self.root))
+            .map_err(|_| "the original path is outside the library")?;
+        let mut parent = root;
+        for component in relative.parent().ok_or("invalid destination")?.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err("invalid destination directory".into());
+            };
+            parent.push(name);
+            match std::fs::create_dir(&parent) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            if !std::fs::symlink_metadata(&parent)
+                .map_err(|error| error.to_string())?
+                .file_type()
+                .is_dir()
+            {
+                return Err("a destination directory is not a regular directory".into());
+            }
+        }
+        self.atomic_write(
+            &parent.join(relative.file_name().ok_or("invalid destination")?),
+            &bytes,
+        )?;
+        Ok(())
+    }
+
     fn managed_source_path_for_track(&self, track: &Track) -> Result<PathBuf, String> {
         let path = Path::new(&track.file_path)
             .canonicalize()
@@ -1503,7 +1615,10 @@ impl Library {
         let source_bytes = crate::bounded_io::read(&source_path, MAX_SOURCE_BYTES)?;
         let source_buffer = crate::player::decode_bytes(&source_bytes)?;
         if source_buffer.duration_ms() > crate::player::MAX_DURATION_MS {
-            return Err("WAV exceeds the 15 minute conversion limit".to_string());
+            return Err(format!(
+                "WAV exceeds the {} minute conversion limit",
+                crate::audio::MAX_DURATION_MINUTES
+            ));
         }
         let mut metadata = serato::read_audio_file(&source_path)?.metadata;
         metadata.bpm = track.bpm.or(metadata.bpm);
@@ -2338,8 +2453,8 @@ impl Library {
     /// Persist extracted sounds: files under `<looper>/` + rows.
     /// Idempotent on `(source_hash, source_sound_id)`.
     ///
-    /// Audio decode + BPM analysis run in bounded parallel batches; file writes
-    /// and SQLite operations remain ordered on the import worker.
+    /// Decode, file writes and SQLite operations remain ordered on the import
+    /// worker. Larger tempo analyses may share correlation work with a thread.
     #[allow(clippy::too_many_arguments)]
     pub fn import_sounds(
         &self,
@@ -2634,13 +2749,11 @@ impl Library {
             }
         };
         let total = sounds.len();
-        // Preparation retains PCM and analysis scratch; never multiply that
-        // working set by the machine's CPU count.
+        // Prepare one sound at a time to bound PCM and staging memory.
         let workers = 1;
 
-        // Decode and BPM-analyze small bounded batches in parallel. Keep all
-        // SQLite writes and atomic file copies on this worker thread and commit
-        // each batch in original SWF sound order.
+        // BPM analysis can share its envelope across threads. Decode and commit
+        // individual sounds in source order on the import worker.
         // Keep the counters outside the unwind boundary so a decoder or callback
         // panic cannot erase the last completed items from the terminal report.
         let import_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -2854,26 +2967,7 @@ impl Library {
                                 // account for it before any fallible BPM update.
                                 added += 1;
                                 track_ids.push(id);
-                                if let Some(mut estimate) = item.estimate {
-                                    self.refine_container_tempo(
-                                        id,
-                                        source_type,
-                                        source_hash,
-                                        &item.buffer,
-                                        &mut estimate,
-                                    )
-                                    .map_err(|error| {
-                                        (
-                                            make_partial(
-                                                &looper,
-                                                added,
-                                                already_there,
-                                                failed.clone(),
-                                                track_ids.clone(),
-                                            ),
-                                            error,
-                                        )
-                                    })?;
+                                if let Some(estimate) = item.estimate {
                                     self.update_bpm(
                                         id,
                                         estimate.bpm,

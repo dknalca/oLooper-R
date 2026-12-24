@@ -12,6 +12,7 @@ use std::sync::{
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BpmScope {
     Library,
+    CustomAudio,
     Looper { source_hash: String },
     Playlist { playlist_id: i64 },
 }

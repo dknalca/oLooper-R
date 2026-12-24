@@ -101,7 +101,7 @@ Waveform rendering and library integration are separate specs.
 ## Platform considerations
 
 - rodio backend (ADR 0002): perceptually gapless, latency not guaranteed. Input
-  files are capped at 512 MiB and 15 minutes. The decoded-track cache is bounded
+  files are capped at 512 MiB and 16 minutes. The decoded-track cache is bounded
   dynamically to one eighth of available system RAM, capped at 512 MiB and 32
   tracks.
 - Share the system-memory sample for one second. If unavailable, use at most

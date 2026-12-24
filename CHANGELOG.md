@@ -1,6 +1,12 @@
 # Release notes
 
-## Unreleased
+## Unreleased — v0.9.3 en preparación
+
+- Mejorar la navegación por teclado, la búsqueda y los menús contextuales de
+  biblioteca, loopers, pistas y CUE. Versión local de prueba; no publicada.
+- Ignorar cabeceras Flash sin bloques de audio y distinguir el límite de
+  duración del límite de memoria en la decodificación.
+- Subir el límite de duración de práctica a 16:00.
 
 ## 0.9.2 — macOS Universal 2
 

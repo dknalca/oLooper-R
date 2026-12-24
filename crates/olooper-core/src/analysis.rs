@@ -6,9 +6,14 @@
 
 use serde::{Deserialize, Serialize};
 
+#[path = "analysis_beattrack.rs"]
+mod beattrack;
 #[path = "analysis_loop.rs"]
 mod loop_tempo;
-pub(crate) use loop_tempo::refine_sequence;
+#[path = "analysis_percussive.rs"]
+mod percussive;
+#[path = "analysis_spectral.rs"]
+mod spectral;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TempoContext {

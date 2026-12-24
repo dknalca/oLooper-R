@@ -3,7 +3,7 @@ use std::io::Cursor;
 
 use rodio::{Decoder, Source as _};
 
-use crate::audio::{LoopBuffer, MAX_DURATION_MS};
+use crate::audio::{LoopBuffer, MAX_DURATION_MINUTES, MAX_DURATION_MS};
 
 /// Decode any supported audio bytes into interleaved PCM.
 pub fn decode_bytes(data: &[u8]) -> Result<LoopBuffer, String> {
@@ -151,7 +151,9 @@ fn decode_isomp4(data: Vec<u8>) -> Result<LoopBuffer, String> {
             return Err("decoded audio exceeds the PCM memory budget".into());
         }
         if samples.len() as u128 + (end_sample - start_sample) as u128 > max_samples {
-            return Err("track is over the 15 min practice limit".to_string());
+            return Err(format!(
+                "track is over the {MAX_DURATION_MINUTES} min practice limit"
+            ));
         }
         samples.extend_from_slice(&decoded_samples[start_sample..end_sample]);
     }
@@ -165,7 +167,7 @@ fn decode_isomp4(data: Vec<u8>) -> Result<LoopBuffer, String> {
     };
     if buffer.duration_ms() > MAX_DURATION_MS {
         return Err(format!(
-            "track is {} min, over the 15 min practice limit",
+            "track is {} min, over the {MAX_DURATION_MINUTES} min practice limit",
             buffer.duration_ms() / 60_000
         ));
     }
@@ -180,17 +182,22 @@ fn decode_owned(data: Vec<u8>) -> Result<LoopBuffer, String> {
     }
     let max_samples =
         (MAX_DURATION_MS as u128 * rate as u128 / 1000).saturating_mul(channels as u128) as usize;
-    let max_samples =
-        max_samples.min(crate::memory::working_budget(crate::memory::MAX_PCM_BYTES) / 2);
+    let pcm_budget = crate::memory::working_budget(crate::memory::MAX_PCM_BYTES) / 2;
+    let sample_limit = max_samples.min(pcm_budget);
     let mut samples = Vec::new();
-    for sample in dec.take(max_samples.saturating_add(1)) {
+    for sample in dec.take(sample_limit.saturating_add(1)) {
         if samples.len() % 65536 == 0 {
             crate::check_cancelled()?;
         }
         samples.push(sample);
     }
     if samples.len() > max_samples {
-        return Err("track is over the 15 min practice limit".to_string());
+        return Err(format!(
+            "track is over the {MAX_DURATION_MINUTES} min practice limit"
+        ));
+    }
+    if samples.len() > pcm_budget {
+        return Err("decoded audio exceeds the PCM memory budget".into());
     }
     if samples.is_empty() {
         return Err("audio contains no decodable frames".into());
@@ -202,7 +209,7 @@ fn decode_owned(data: Vec<u8>) -> Result<LoopBuffer, String> {
     };
     if buf.duration_ms() > MAX_DURATION_MS {
         return Err(format!(
-            "track is {} min, over the 15 min practice limit",
+            "track is {} min, over the {MAX_DURATION_MINUTES} min practice limit",
             buf.duration_ms() / 60_000
         ));
     }

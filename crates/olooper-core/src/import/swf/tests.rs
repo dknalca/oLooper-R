@@ -260,6 +260,75 @@ fn adpcm_sound_is_decoded_to_wav() {
 }
 
 #[test]
+fn uncompressed_define_sound_formats_zero_and_three_become_wav() {
+    for format in [FORMAT_UNCOMPRESSED_NATIVE, FORMAT_UNCOMPRESSED_LE] {
+        let flags = (format << 4) | 0x0F; // 44.1 kHz, 16-bit stereo
+        let samples = [1i16, -4, 3, -6];
+        let payload = samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut tag = 7u16.to_le_bytes().to_vec();
+        tag.push(flags);
+        tag.extend_from_slice(&2u32.to_le_bytes());
+        tag.extend_from_slice(&payload);
+        let sound = parse_define_sound(&tag, 1024).unwrap();
+        assert_eq!(sound.codec, "wav");
+        assert_eq!(sound.sample_count, 2);
+        assert_eq!(&sound.frames[..4], b"RIFF");
+        assert_eq!(&sound.frames[44..], payload);
+    }
+
+    // Eight-bit PCM is unsigned in RIFF/WAVE and is promoted to signed
+    // 16-bit samples by centering at 128.
+    let wav = wav_from_pcm(&[0, 128, 255], 0x0C, 3, FORMAT_UNCOMPRESSED_LE).unwrap();
+    assert_eq!(
+        &wav[44..],
+        &[-32768i16, 0, 32512]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn uncompressed_stream_blocks_are_assembled_and_empty_headers_keep_their_ids() {
+    let head = swf_tag(TAG_SOUND_STREAM_HEAD2, &[0x0F, 0x0F, 0, 0]);
+    let samples = [1i16, -4, 3, -6];
+    let payload = samples
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect::<Vec<_>>();
+    let mut tags = head.clone();
+    tags.extend(swf_tag(TAG_SOUND_STREAM_BLOCK, &payload));
+    let parsed = parse(&fws_file(10, &tags)).unwrap();
+    assert_eq!(parsed.sounds.len(), 1);
+    assert_eq!(parsed.sounds[0].id, 0x8000);
+    assert_eq!(parsed.sounds[0].codec, "wav");
+    assert_eq!(parsed.sounds[0].sample_count, 2);
+    assert_eq!(&parsed.sounds[0].frames[44..], payload);
+
+    let mut with_empty_header = head;
+    with_empty_header.extend(tags);
+    let parsed = parse(&fws_file(10, &with_empty_header)).unwrap();
+    assert!(parsed.skipped.is_empty());
+    assert_eq!(parsed.sounds.len(), 1);
+    assert_eq!(parsed.sounds[0].id, 0x8001);
+}
+
+#[test]
+fn mp3_stream_with_blocks_but_without_mpeg_frames_is_reported() {
+    let mut tags = swf_tag(TAG_SOUND_STREAM_HEAD2, &[0x0F, 0x2F, 0, 0, 0, 0]);
+    tags.extend(swf_tag(TAG_SOUND_STREAM_BLOCK, &[1, 0, 0, 0]));
+    let parsed = parse(&fws_file(10, &tags)).unwrap();
+    assert!(parsed.sounds.is_empty());
+    assert_eq!(
+        parsed.skipped[0].reason,
+        "streaming sound contains no decodable audio frames"
+    );
+}
+
+#[test]
 fn adpcm_resets_its_predictor_every_4096_output_frames() {
     let mut bits = Vec::new();
     let mut current = 0u8;

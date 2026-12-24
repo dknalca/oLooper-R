@@ -666,12 +666,14 @@ fn cancelled_decode_does_not_wait_for_the_transient_work_slot() {
 
 #[test]
 fn decoding_stops_when_pcm_exceeds_the_practice_duration() {
+    let at_limit = pcm_wav(MAX_DURATION_MS as usize * 8);
+    assert_eq!(decode_job(at_limit).unwrap().duration_ms(), MAX_DURATION_MS);
     let frames = (MAX_DURATION_MS as usize + 1) * 8;
     let bytes = pcm_wav(frames);
     let error = decode_bytes(&bytes).unwrap_err();
-    assert!(error.contains("15 min practice limit"), "{error}");
+    assert!(error.contains("16 min practice limit"), "{error}");
     let error = decode_job(bytes).unwrap_err();
-    assert!(error.contains("15 min practice limit"), "{error}");
+    assert!(error.contains("16 min practice limit"), "{error}");
 }
 
 #[test]

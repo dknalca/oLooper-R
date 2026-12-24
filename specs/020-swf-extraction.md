@@ -25,12 +25,20 @@ Never executes ActionScript; never requires Flash.
 - `DefineSound` Flash ADPCM (format id 1) is decoded to a derived PCM WAV.
   The source SWF remains untouched; malformed bitstreams and unreasonable
   declared sample counts are skipped per sound.
-- `ZWS` (LZMA) and remaining non-MP3/non-ADPCM sound formats are explicitly
-  unsupported, reported as `unsupported`, never guessed.
+- `DefineSound` uncompressed PCM (format ids 0, native-endian, and 3,
+  little-endian) is converted to a derived 16-bit PCM WAV. The declared rate,
+  channel count, sample width, and sample count are validated against the
+  payload and memory budget; malformed or oversized sounds are skipped.
 - MP3 streaming audio declared by `SoundStreamHead`/`SoundStreamHead2` and
   carried by `SoundStreamBlock` is assembled in frame order into a derived
   track. Blocks have bounded aggregate size and malformed stream headers or
   blocks are skipped without affecting independent `DefineSound` extraction.
+- Uncompressed PCM streaming audio (formats 0 and 3) is assembled from
+  `SoundStreamBlock` payloads into derived 16-bit PCM WAV. A valid stream head
+  without any audio blocks is reported as an empty stream, not a malformed
+  codec.
+- `ZWS` (LZMA) and remaining sound formats are explicitly unsupported and
+  reported per sound; their bytes are never guessed or executed.
 - Sound decoding and BPM analysis prepare one sound at a time under the shared
   working-memory guard (ADR 0022); derived-file writes and SQLite rows commit
   serially in source order.
@@ -42,8 +50,9 @@ Never executes ActionScript; never requires Flash.
 
 ## Outputs
 
-- MP3 frames are preserved; Flash ADPCM is written as derived PCM WAV. Validated
-  audio files are atomically written as `<library>/<looper-name>/NN_<id>.<codec>`.
+- MP3 frames are preserved; Flash ADPCM and supported uncompressed PCM are
+  written as derived PCM WAV. Validated audio files are atomically written as
+  `<library>/<looper-name>/NN_<id>.<codec>`.
 - Extracted MP3/WAV files get ID3 `TPE1` from a source filename prefix of
   `Artist - Looper Name` and `TALB` from `Looper Name`; without that separator,
   artist is left unset and album uses the full looper name.
@@ -98,3 +107,6 @@ Never executes ActionScript; never requires Flash.
 
 - `ZWS` support, Nellymoser transcoding, ActionScript, streaming sounds beyond
   MP3 `SoundStreamHead`/`SoundStreamBlock` assembly, as separate tracks.
+Una cabecera de streaming válida sin bloques no representa una pista: se
+omite del informe, pero sigue reservando su identificador sintético. Si
+hay bloques y ninguno aporta tramas decodificables, sí se informa.

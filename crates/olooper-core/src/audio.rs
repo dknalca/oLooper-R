@@ -1,7 +1,8 @@
 //! Shared decoded-audio data used by the practice player.
 
 /// Tracks longer than this are rejected (memory and practice-loop scope).
-pub const MAX_DURATION_MS: u64 = 15 * 60 * 1000;
+pub const MAX_DURATION_MINUTES: u64 = 16;
+pub const MAX_DURATION_MS: u64 = MAX_DURATION_MINUTES * 60 * 1000;
 
 /// Decoded, interleaved track audio.
 #[derive(Debug, Clone)]

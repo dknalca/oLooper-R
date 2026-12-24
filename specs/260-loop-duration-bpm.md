@@ -7,6 +7,206 @@
 - Relacionado: specs 010 (biblioteca), 020 (SWF), 095 (importación), 130 (Serato),
   190 (Tap tempo) y 200 (hardening).
 
+## Después de 0.9.2 — análisis de compases y ataques
+
+### Experimento circular y eventos por banda
+
+`analysis_circular.rs` se compila solo en pruebas. Compara independientemente
+cada sonido con el detector activo. Usa las ventanas de flujo ya calculadas,
+con tiempos absolutos y sin duplicar solapamientos. No se concatenan ventanas
+separadas ni se interpreta un hueco como silencio.
+
+- Huella de 16 posiciones por compás: máximo por banda (graves, cuerpo ×
+  ataque de caja con raíz cuadrada, agudos), normalizado por el pico de cada
+  banda. Se comparan posiciones homólogas de compases consecutivos incluido
+  último → primero, mediante `2·Σxy/Σ(x²+y²)`. Se prueban cuatro desfases
+  fraccionarios. Se exigen dos compases y 16 pares observados con energía
+  total positiva. Una frase repetida a varias escalas puede empatar.
+- Eventos: máximos locales desde el 15 % del pico, separados al menos 45 ms
+  por banda. En 32 fases de dos pulsos se mide la proporción ponderada de
+  eventos alineados con graves en 1/3 y caja en 2/4, con tolerancia triangular
+  de un cuarto de pulso. Se exige un mínimo de dos eventos por cada una de
+  esas bandas. Los agudos a corcheas modulan hasta un 10 %. Son aproximaciones
+  espectrales, no pistas de instrumentos separados.
+
+Con `OLOOPER_TEMPO_SWF` y `OLOOPER_TEMPO_HASH` definidos, ejecutar
+`cargo test --release --locked --manifest-path crates/olooper-core/Cargo.toml
+--lib compare_wave_grids -- --ignored --nocapture`. Cada fila `GRID` contiene
+índice, ID, BPM actual, confianza, compases, BPM nominal, repetición y eventos
+(`-1` indica ausencia de evidencia). Se exploran 20–300 BPM; el diagnóstico
+no utiliza el orden de los sonidos ni escribe en la biblioteca.
+
+Para comparar las señales por separado se toma el máximo único de cada
+columna entre 59 y 175 BPM nominales, con la precisión impresa. En las
+primeras once pistas verificadas de Eighth Wave, el detector activo y la
+repetición circular dan 11/11. Los eventos dan 3/11: prefieren el doble en
+siete pistas y 83,3 en vez de 66,7 en la cuarta. No usar este patrón de
+percusión como voto de tempo. La coincidencia circular no demuestra mejora:
+las once referencias son lentas y la rejilla más gruesa puede absorber
+variaciones que penalizan al doble tempo.
+
+En Eighth Wave destaca la pista 12: ambos experimentos proponen 78 frente
+a 117 actuales; repetición 0,9346 frente a 0,7961 del segundo candidato.
+En la 44 ambos proponen 160 frente a 80, pero la diferencia de repetición
+es de apenas 0,0032. Verificar de oído antes de cambiar la selección.
+
+| Wave | Pistas | Circular = actual | Eventos = actual | Ambos coinciden en otra propuesta (pista: actual → propuesta) |
+|---|---:|---:|---:|---|
+| Seventh | 55 | 41 | 22 | 1: 120 → 60; 15: 160 → 80 |
+| Eighth | 52 | 45 | 16 | 12: 117 → 78; 44: 80 → 160 |
+| Ninth | 44 | 35 | 25 | 25: 137,3 → 103 |
+
+Coincidencias exactas a una décima, no aciertos sobre 151 etiquetas.
+Los eventos dan un ganador único en 150 pistas. De los 30 desacuerdos
+circulares, 13 tienen una ventaja de al menos 0,05 sobre la segunda opción.
+Usar esa diferencia para priorizar escuchas, no como umbral de producción.
+
+### Contraste externo con Beat This! y Chroma
+
+#### Desempate métrico experimental recuperado
+
+`analysis_meter.rs` compara las dos octavas con las mismas ventanas y rejilla,
+separando niveles de pulso, subdivisión, compás y frase. Si el margen absoluto
+es inferior a 0,04, no cambia la estimación. No utiliza el orden de las pistas;
+cuando modifica una octava limita la confianza a 0,49. En la medición histórica
+de 104 pares propuso 43 lentos, 24 rápidos y se abstuvo en 37; en las once
+referencias comprobadas propuso cinco correctamente y se abstuvo en seis.
+Es una señal experimental, no una validación independiente de precisión.
+
+[Resultados por pista](260-wave-comparison.csv), 151 sonidos REDUX en orden
+de extracción (índices desde 1). PCM del mismo decodificador Rust, promediado
+entre canales y transmitido en memoria. Experimentos externos, sin ajustes
+por orden, sin plegar octavas y sin dependencias de ejecución para oLooper.
+
+- `beat_this`: Beat This! 1.1.0, `Audio2Beats`, CPU, PyTorch 2.2.2, sin DBN,
+  [final0](https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt)
+  SHA-256 `8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331`.
+  Para tiempos `t` en segundos, `k=min(4,len(t)-1)`, BPM =
+  `60*k/mediana(t[i+k]-t[i])`. `downbeat_4_4` aplica la misma operación
+  al inicio de compás y multiplica por cuatro; es otra salida del mismo
+  modelo, no una referencia independiente. Sin estimación con menos de
+  tres marcas (Seventh 55). Valores extremos reflejan la salida sin filtrar.
+- `chroma`: soxr a 22050 Hz, Hann de 4096 muestras centrada con cierre
+  circular, salto 512. Agrupar potencia de 65–2000 Hz en 12 notas por
+  semitono más cercano (La=440), raíz cuadrada y normalización L2. Cambio
+  `w` = distancia coseno entre cuadros a ±5 saltos. Para cada candidato de
+  `n` compases entre 59 y 175 BPM, medir `|Σ w·exp(2πi·n·t)| / Σ w` con
+  `t` como fracción del loop. Se elige el máximo: mide concentración de
+  cambios en una fase del compás, no identifica acordes ni su métrica.
+
+| Señal | 11 confirmadas | Solo actual en las 30 discrepancias | Solo circular | Ambos | Ninguno |
+|---|---:|---:|---:|---:|---:|
+| Beat This! (pulsos, ±2,5 %) | 3 | 17 | 4 | 0 | 9 |
+| Chroma (BPM a una décima) | 1 | 11 | 8 | 0 | 11 |
+
+En las once confirmadas todos los fallos de ambas señales son al doble.
+Beat This! y circular coinciden frente al actual en Seventh 11 y 15,
+Eighth 44 y Ninth 4. En las cuatro también coincide el cálculo por inicio
+de compás, pero ninguna tiene etiqueta confirmada. Priorizar su escucha
+junto a ejemplos rápidos confirmados antes de calibrar pesos. En Eighth 12
+y Ninth 25 las salidas neuronales discrepan entre sí: ni los pulsos ni los
+inicios de compás resuelven la elección directamente. Mantener el detector
+actual: estas mediciones no justifican una votación automática.
+
+### Seguimiento y ambigüedad
+
+Las octavas ya se comparan dentro de cada familia de duración. Si las dos
+familias mejor clasificadas difieren como máximo 0,015 y sus representantes
+tienen una relación de compases 3:4 (o 1:2), se hace un desempate opcional con
+seguimiento de pulsos. Se exige que al menos dos tercios de las ventanas
+disponibles concuerden dentro del 2,5 % **tanto** en el flujo espectral como
+en su versión percusiva; de otro modo se conserva la primera candidata. El
+seguimiento se basa en autocorrelación, peine y trayectoria Viterbi; su prior
+de tempo puede introducir sesgos, por lo que no crea candidatos y no modifica
+una familia que gane claramente. La confianza de una disputa cercana se limita
+a 0,49. Esto no es una comparación exhaustiva de todas las relaciones posibles.
+
+La señal percusiva se obtiene con medianas temporales y frecuenciales de cinco
+bins, máscara blanda y flujo de magnitud. Se calcula solo para el desempate,
+con hasta tres ventanas de 16 s, procesadas una a una y con cancelación. Es
+evidencia adicional, no audio separado para reproducción ni clasificación
+infalible de instrumentos. Se mantienen los 11/11 tempos de referencia de
+Eighth Wave; esto no demuestra una mejora sobre una colección independiente.
+En Ninth Wave se mantienen los 44 BPM individuales de la medición previa y
+coinciden con los importados en una biblioteca temporal; no se dispone de
+referencias auditivas confirmadas para calcular su precisión.
+En Seventh Wave también coinciden los 55 BPM individuales e importados: nueve
+valores importados difieren de la medición histórica con refinamiento secuencial
+(pistas 33, 38–43, 45 y 46). Sus BPM reales no están verificados.
+
+Se ha retirado el refinamiento por pistas anteriores de la importación y del
+reanálisis. La misma señal se analiza sin depender de su posición ni del BPM
+de otros archivos; no se modifican valores existentes hasta que se solicite
+su reanálisis. La sección histórica «Seguimiento 0.9.2» describe el
+comportamiento anterior, ya desactivado.
+
+En `PerfectLoop4_4`, se compara la autocorrelación de energía y cambios
+rápidos de señal (70 %) con la alineación del flujo espectral (30 %).
+Se busca evidencia de bombo, caja y subdivisiones sin asumir que el primer
+golpe sea el inicio del compás. Esta comparación sustituye la penalización
+por frase corta de 0.9.2, que en el código se aplicaba también a frases largas.
+Si el pulso rápido y el contratiempo son débiles, se comparan repeticiones a
+1, 2, 4 y 8 pulsos antes de escoger la mitad. La confianza queda limitada
+a 0,49 al cambiar de octava. Un pico local corroborado por repeticiones
+puede corregir hasta un 4 % de desfase por recorte o silencio añadido.
+
+Referencias consultadas: [librosa, tempograma y proporciones métricas](https://github.com/librosa/librosa/blob/main/librosa/feature/rhythm.py)
+y [aubio, autocorrelación y peine de armónicos](https://github.com/aubio/aubio/blob/master/src/tempo/beattracking.c).
+Se reutiliza la implementación Rust del proyecto para loops de duración conocida.
+
+Calibración en «The Eighth Wave Looper - REDUX», primeras once pistas
+individuales en orden de fuente, sin historial, coincidencia a una décima:
+
+| Detector | BPM | Aciertos |
+|---|---|---|
+| 0.9.2 | 61; 130; 65; 295,8; 140; 140; 140; 95,4; 62,1; 295,7; 288,7 | 2/11 |
+| Con análisis espectral | 61; 65; 65; 66,7; 70; 70; 70; 71; 71; 73; 77 | 11/11 |
+
+Es un único looper de calibración, no una evaluación independiente.
+Para reproducir: `OLOOPER_TEMPO_SWF='/ruta/al/archivo.swf' cargo test --locked
+--manifest-path crates/olooper-core/Cargo.toml --test real_looper_tempo user_checked_tempos -- --ignored`.
+El test verifica el hash al decodificar y no abre la biblioteca.
+
+Contraste independiente en «The Seventh Wave Looper - REDUX» (SHA-256
+`f9f9f7615ba61fc9225fb41902623a8bcfa7b50297a1c8e2939895f228abf02a`):
+55 sonidos importados en biblioteca temporal. 46 coinciden con el análisis
+aislado y 9 cambian por contexto (33, 38–43, 45 y 46). No hay etiquetas
+verificadas para calcular precisión. Para repetir, definir `OLOOPER_TEMPO_SWF`
+y `OLOOPER_TEMPO_HASH` y ejecutar `cargo test --release --locked --manifest-path
+crates/olooper-core/Cargo.toml --test real_looper_tempo compare_imported_tempos
+-- --ignored --nocapture`. Columnas: pista, ID, BPM aislado, confianza aislada,
+BPM importado y compases estimados.
+
+### Periodicidad independiente por banda
+
+Cuando compiten octavas preferentes, se autocorrelacionan los ataques de
+graves (40–150 Hz) a uno y dos pulsos, de caja (180–500 y 1500–5000 Hz)
+a dos pulsos descontando la repetición a uno, y de charles (6–14 kHz)
+a medio pulso. Se promedian hasta tres ventanas. El voto de caja requiere
+apoyo de graves y los agudos aportan como máximo el 20 % del factor de
+refuerzo. El peso de este voto es 0,20 al elegir octava. No usa pistas vecinas.
+
+En audio sintético a 12 y 24 kHz la señal prefiere 120 frente a 60 y 240.
+Al activar el voto se mantienen los 11 aciertos de Eighth Wave. En Seventh
+Wave no cambia ningún BPM de los 55; cambia la confianza aislada de las
+pistas 12 y 52. No se ha demostrado una ganancia de precisión en audio real.
+
+### Comparación de estructura 4/4 entre familias
+
+El patrón de graves y caja ya se comparaba entre octavas. Ahora también aporta
+un voto limitado a la clasificación entre familias de compases: se ignora la
+alineación inferior a 0,25 y se suma `0,06 * max(0, alineación - 0,25)` a
+la clasificación, sin sumar ese voto al soporte usado para la confianza.
+La plantilla admite desplazamiento de fase y no exige charles. Es una
+heurística para ritmos compatibles, no una identificación de instrumentos
+ni una prueba de compás. Se mantienen candidaturas de cualquier número entero
+de compases, incluidas 3, 6, 12 y 24, y no se usa el orden de las pistas.
+
+Comprobación: los once BPM de referencia de Eighth Wave permanecen iguales.
+En Ninth Wave no cambia ninguno de los 44 BPM individuales; las pistas 25 y 44
+siguen en 137,3 y 85,3. Las alternativas 103 y 64 son hipótesis, no referencias
+confirmadas: no se ha demostrado todavía una mejora en este looper.
+
 ## Seguimiento 0.9.2 — contexto de secuencia
 
 - `analysis_loop::refine_sequence` puede ajustar una estimación débil usando solo
@@ -146,7 +346,7 @@ Puntos delicados del código actual:
 
 - `BpmEstimate` tiene `bpm` y `confidence`.
 - El rango de BPM que aceptan metadatos y backend es **20–300**, distinto del
-  rango preferente automático 65–150. Un 60 o un 240 elegido manualmente es válido.
+  rango preferente de loops 59–175. Un 60 o un 240 elegido manualmente es válido.
 - La advertencia de revisión usa confianza `< 0.5` en Sidebar.
 - `bpm_source = 'manual'` protege una elección confirmada; no debe desaparecer por
   reanalizar, importar, cambiar el título o sincronizar metadatos.
@@ -237,7 +437,7 @@ Guía para implementar la clasificación:
 3. Priorizar frases de potencia de dos si la evidencia no distingue las familias.
    Permitir que una evidencia claramente superior seleccione frases de tres,
    seis u otro número de compases; de lo contrario, mantener baja confianza.
-4. Si dentro de una familia hay un representante entre **65 y 150**, preferirlo
+4. Si dentro de una familia hay un representante entre **59 y 175**, preferirlo
    como sugerencia inicial. Esto es una preferencia automática, nunca una
    validación de las elecciones manuales.
 5. Si todavía hay empate, usar una regla determinista documentada (por ejemplo,
@@ -365,7 +565,7 @@ de mitad/doble en varios handlers JSX.
 6. Si falta BPM, no ofrecer `0`, `NaN` ni valores inventados. Esperar la sugerencia
    o permitir introducir/Tap tempo.
 
-Rango y compatibilidad de compases son conceptos distintos. Un 60 BPM puede
+Rango y compatibilidad de compases son conceptos distintos. Un 55 BPM puede
 estar fuera del rango preferente automático y seguir siendo una opción válida.
 Mantener el campo libre como vía de corrección, también para material no 4/4.
 

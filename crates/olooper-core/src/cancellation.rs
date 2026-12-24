@@ -6,8 +6,11 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+/// Tracks registered imports. `false` means registered but not cancelled.
 pub static CANCELLED_IMPORTS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+/// Requests that arrive before an import registers its ID.
 pub static EARLY_CANCELLATIONS: Mutex<VecDeque<(String, Instant)>> = Mutex::new(VecDeque::new());
+pub(crate) const EARLY_CANCEL_TTL: Duration = Duration::from_secs(30);
 
 thread_local! {
     pub static IMPORT_CONTEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -32,7 +35,7 @@ pub fn import_cancelled(job_id: &str) -> bool {
         || EARLY_CANCELLATIONS
             .lock()
             .map(|mut pending| {
-                pending.retain(|(_, time)| time.elapsed() < Duration::from_secs(30));
+                pending.retain(|(_, time)| time.elapsed() < EARLY_CANCEL_TTL);
                 pending.iter().any(|(id, _)| id == job_id)
             })
             .unwrap_or(false)
@@ -44,6 +47,8 @@ pub fn import_unmark_cancelled(job_id: &str) {
     }
 }
 
+/// Check the current thread's job from shared parsing and analysis code.
+/// A BPM cancellation takes precedence if both contexts are set.
 pub fn check_cancelled() -> Result<(), String> {
     if bpm_cancelled() {
         return Err("BPM analysis cancelled".into());
