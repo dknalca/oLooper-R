@@ -125,3 +125,16 @@ output device selection. Empty `bindings` is valid. Names are 1–80 characters.
 
 - Continuous CC/fader control, RGB color programming/vendor SysEx, Note Off actions, and multiple
   simultaneous MIDI inputs.
+# Feedback y borrado individual
+
+Las dos asignaciones se presentan por orden determinista, con un botón de
+borrado por control; al borrar el primero el restante pasa a la primera
+columna. El formato de persistencia no cambia. Un control ya asignado a otra
+acción no se mueve automáticamente: primero hay que borrarlo explícitamente.
+La acción correspondiente se resalta brevemente al recibir el evento MIDI.
+La columna no representa una posición persistente ni un deck específico.
+Cada columna dispone de aprendizaje y cancelación propios: al aprender sobre
+una asignación existente se sustituye únicamente esa asignación tras recibir
+un control válido. Los conflictos no modifican ninguna asignación. Primero
+debe ocuparse la primera columna; tras aprender, la ordenación automática
+puede cambiar la columna visual del control recién asignado.

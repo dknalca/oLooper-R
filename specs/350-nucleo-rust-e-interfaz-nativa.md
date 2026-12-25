@@ -44,6 +44,15 @@ Las ventanas de Audio, MIDI y Atajos comparten la paleta oscura y se abren desde
 
 La barra de posición y la onda comparten un reloj visual interpolado. El motor sigue siendo la referencia en pausas y saltos; la extrapolación se limita si el audio no avanza. La preparación inicial del catálogo se ejecuta en segundo plano antes de cambiar de biblioteca. Las pruebas de interfaz verifican el centro del botón de cada fila, su acción y que Espacio no controle el audio mientras se escribe en la búsqueda.
 
+El reloj del transporte alterna al pulsarlo entre posición/duración y tiempo
+restante de pista. El restante se limita a cero y se calcula en tiempo de pista,
+sin estimar velocidad de reproducción ni repetición de bucle.
+
+El reproductor muestra el BPM original y el efectivo (original multiplicado
+por la velocidad) y abre el diálogo de edición al pulsarlos. La pista activa
+se puede editar aunque el filtro actual la oculte; se conserva como destino la
+biblioteca abierta y la identidad de la pista, no la fila visible.
+
 Esta prueba no decide aún la tecnología definitiva: faltan pruebas manuales de audio e interfaz, Windows, accesibilidad, rendimiento, integración de escritorio y revisión de licencias de Slint para la distribución elegida.
 
 ### Plan para pasar de prototipo a beta de uso diario

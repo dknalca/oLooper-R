@@ -79,3 +79,14 @@ old loop, late decoder cancellation, and a full mixer-to-engine prepared handoff
 Native audio-device/driver transition latency still requires listening tests.
 These automated tests verify source boundaries, not a universal zero-gap claim
 across devices or different sample rates.
+
+## Historial de sesión en Slint
+
+Random manual y temporizado comparten un historial en memoria de las pistas
+cargadas correctamente, incluidas las elegidas manualmente. Seleccionan
+uniformemente entre pistas disponibles de la vista actual que no hayan
+aparecido en el ciclo, excluyendo siempre la pista actual. Una precarga no
+cuenta hasta que se completa. Si ya no quedan candidatas sin escuchar en esa
+vista, comienza un ciclo nuevo sin repetir inmediatamente la pista actual.
+Cambiar de biblioteca borra el historial; los cambios de filtro no lo borran,
+pero pueden agotar el ciclo de la vista seleccionada y provocar su reinicio.

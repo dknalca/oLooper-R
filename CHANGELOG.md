@@ -2,6 +2,17 @@
 
 ## Unreleased — v0.9.3 en preparación
 
+- Mostrar los dos controles MIDI de cada acción en columnas independientes.
+- Aprender o sustituir individualmente el control de cada columna MIDI.
+- Alternar el reloj del reproductor entre posición/duración y tiempo restante
+  de pista.
+- Mostrar el BPM original y el efectivo en la onda; pulsarlos abre el ajuste de
+  la pista activa, también cuando está filtrada en la biblioteca.
+- Evitar repeticiones en Random hasta agotar las pistas disponibles de la vista
+  actual, tanto al usarlo manualmente como con temporizador.
+- Permitir borrar cada control MIDI por separado, impedir reasignaciones
+  silenciosas entre acciones y resaltar la acción que recibe un evento.
+
 - Mejorar la navegación por teclado, la búsqueda y los menús contextuales de
   biblioteca, loopers, pistas y CUE. Versión local de prueba; no publicada.
 - Ignorar cabeceras Flash sin bloques de audio y distinguir el límite de

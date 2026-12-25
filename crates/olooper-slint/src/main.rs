@@ -12,7 +12,7 @@ use olooper_core::{
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -341,9 +341,10 @@ enum Update {
     AudioMessage(String),
     MidiInputs(Vec<olooper_core::midi::MidiInputInfo>),
     MidiOutputs(Vec<olooper_core::midi::MidiOutputInfo>),
-    MidiBindings(Vec<String>),
+    MidiBindings(Vec<[String; 2]>),
+    MidiActivity(usize),
     MidiConnected(String),
-    MidiLearning(Option<usize>),
+    MidiLearning(Option<(usize, usize)>),
     MidiNavigation(i32),
     CueState(u64, bool, [Option<i64>; 4]),
     MidiMessage(String),
@@ -710,6 +711,7 @@ fn random_candidate<'a>(
     tracks: &'a [Track],
     visible: &[usize],
     selected_id: Option<i64>,
+    played: &mut HashSet<i64>,
     rng: &mut impl rand::Rng,
 ) -> Option<&'a Track> {
     let candidates = || {
@@ -718,14 +720,25 @@ fn random_candidate<'a>(
             .filter_map(|&index| tracks.get(index))
             .filter(|track| track.exists && Some(track.id) != selected_id)
     };
-    // Count and then choose by position to sample uniformly without building
-    // a temporary vector, even in a large collection.
-    let count = candidates().count();
-    if count == 0 {
-        None
-    } else {
-        candidates().nth(rng.random_range(0..count))
+    let available = candidates().count();
+    if available == 0 {
+        return None;
     }
+    let mut count = candidates()
+        .filter(|track| !played.contains(&track.id))
+        .count();
+    if count == 0 {
+        played.clear();
+        if let Some(id) = selected_id {
+            played.insert(id);
+        }
+        count = available;
+    }
+    // Sample uniformly without allocating a temporary vector. The successful
+    // load, rather than a speculative/preloaded selection, records history.
+    candidates()
+        .filter(|track| !played.contains(&track.id))
+        .nth(rng.random_range(0..count))
 }
 
 fn waveform_pixels(peaks: &[f32]) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
@@ -987,6 +1000,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
     let mut visible: Vec<usize> = Vec::new();
     let mut query = String::new();
     let mut selected_id: Option<i64> = None;
+    let mut random_played = HashSet::new();
     let mut playlists: Vec<Playlist> = Vec::new();
     let mut collection = Collection::All;
     let mut random_interval: Option<Duration> = None;
@@ -1008,6 +1022,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                     collection = Collection::All;
                     visible = filter.matching_indices(&tracks, &query, &collection, &playlists);
                     selected_id = None;
+                    random_played.clear();
                     waveform_cache = prepared.waveform_cache;
                     let label = prepared.library.root.display().to_string();
                     library = Some(prepared.library);
@@ -2043,11 +2058,14 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                         }
                         Command::RandomNow => {
                             engine.cancel_boundary_load()?;
-                            let track =
-                                random_candidate(&tracks, &visible, selected_id, &mut rand::rng())
-                                    .ok_or(
-                                        "Random necesita otra pista disponible en la vista actual",
-                                    )?;
+                            let track = random_candidate(
+                                &tracks,
+                                &visible,
+                                selected_id,
+                                &mut random_played,
+                                &mut rand::rng(),
+                            )
+                            .ok_or("Random necesita otra pista disponible en la vista actual")?;
                             let was_playing = engine.status()?.playing;
                             pending = Some(load_track(
                                 library.as_ref().ok_or("Biblioteca no seleccionada")?,
@@ -2147,6 +2165,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                         elapsed = Duration::ZERO;
                     }
                     selected_id = Some(load.track.id);
+                    random_played.insert(load.track.id);
                     let _ = tx.send(Update::Loaded(
                         load.track.id,
                         load.track.title.clone(),
@@ -2219,9 +2238,13 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
             }
             if let Some(interval) = random_interval {
                 if pending.is_none() && random_timing(&status, random_remaining, false).1 {
-                    if let Some(track) =
-                        random_candidate(&tracks, &visible, selected_id, &mut rand::rng())
-                    {
+                    if let Some(track) = random_candidate(
+                        &tracks,
+                        &visible,
+                        selected_id,
+                        &mut random_played,
+                        &mut rand::rng(),
+                    ) {
                         if let Some(lib) = &library {
                             match load_track(lib, &engine, track, false, true, &tx) {
                                 Ok(load) => pending = Some(load),
@@ -2273,6 +2296,10 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
 
 fn time(ms: u64) -> String {
     format!("{}:{:02}", ms / 60_000, (ms / 1000) % 60)
+}
+
+fn remaining_track_time(position_ms: u64, duration_ms: u64) -> String {
+    time((duration_ms / 1000).saturating_sub(position_ms / 1000) * 1000)
 }
 
 fn is_dropped_looper(path: &std::path::Path) -> bool {
@@ -2579,7 +2606,8 @@ fn main() -> Result<(), slint::PlatformError> {
             .iter()
             .map(|name| MidiRow {
                 name: (*name).into(),
-                binding: "Sin asignar".into(),
+                first: "".into(),
+                second: "".into(),
             })
             .collect::<Vec<_>>(),
     )));
@@ -2643,9 +2671,9 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     let main = app.as_weak();
-    midi_window.on_learn(move |index| {
+    midi_window.on_learn(move |index, slot| {
         if let Some(app) = main.upgrade() {
-            app.invoke_learn_midi(index);
+            app.invoke_learn_midi(index, slot);
         }
     });
     let activity = Rc::new(Cell::new(Instant::now()));
@@ -2881,17 +2909,27 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         };
         let model = app.get_tracks();
-        let Some(row) = (0..model.row_count())
+        let row = (0..model.row_count())
             .filter_map(|index| model.row_data(index))
-            .find(|row| row.key == key)
-        else {
+            .find(|row| row.key == key);
+        if row.is_none() && app.get_active_key() != key {
             return;
-        };
+        }
         let root = PathBuf::from(app.get_library_label().as_str());
         *target.borrow_mut() = Some((root.clone(), id));
         taps.borrow_mut().clear();
-        window.set_track_title(row.title);
-        window.set_bpm(if row.bpm == "—" { "".into() } else { row.bpm });
+        if let Some(row) = row {
+            window.set_track_title(row.title);
+            window.set_bpm(if row.bpm == "—" { "".into() } else { row.bpm });
+        } else {
+            window.set_track_title(app.get_current_track());
+            let bpm = app.get_track_bpm();
+            window.set_bpm(if bpm > 0.0 {
+                format!("{bpm:.1}").into()
+            } else {
+                "".into()
+            });
+        }
         window.set_message("Analizando el loop…".into());
         window.set_analyzing(true);
         show_settings(&app, &window);
@@ -2980,9 +3018,11 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     let midi_send = midi_commands.clone();
-    midi_window.on_clear(move |index| {
+    midi_window.on_clear(move |index, slot| {
         if let Ok(index) = usize::try_from(index) {
-            let _ = midi_send.send(midi::MidiCommand::Clear(index));
+            if let Ok(slot) = usize::try_from(slot) {
+                let _ = midi_send.send(midi::MidiCommand::Clear(index, slot));
+            }
         }
     });
     let midi_transport = commands.clone();
@@ -3060,9 +3100,9 @@ fn main() -> Result<(), slint::PlatformError> {
     app.on_disconnect_midi(move || {
         let _ = midi_send.send(midi::MidiCommand::Disconnect);
     });
-    app.on_learn_midi(move |index| {
-        if let Ok(index) = usize::try_from(index) {
-            let _ = midi_commands.send(midi::MidiCommand::Learn(index));
+    app.on_learn_midi(move |index, slot| {
+        if let (Ok(index), Ok(slot)) = (usize::try_from(index), usize::try_from(slot)) {
+            let _ = midi_commands.send(midi::MidiCommand::Learn(index, slot));
         }
     });
     let output_names = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -3901,12 +3941,18 @@ fn main() -> Result<(), slint::PlatformError> {
                         let rows = midi::ACTION_LABELS
                             .iter()
                             .zip(bindings)
-                            .map(|(name, binding)| MidiRow {
+                            .map(|(name, [first, second])| MidiRow {
                                 name: (*name).into(),
-                                binding: binding.into(),
+                                first: first.into(),
+                                second: second.into(),
                             })
                             .collect::<Vec<_>>();
                         window.set_bindings(ModelRc::new(VecModel::from(rows)));
+                    }
+                }
+                Update::MidiActivity(index) => {
+                    if let Some(window) = midi_weak.upgrade() {
+                        window.invoke_show_activity(index as i32);
                     }
                 }
                 Update::MidiConnected(name) => {
@@ -3914,9 +3960,10 @@ fn main() -> Result<(), slint::PlatformError> {
                         window.set_connected_input(name.into());
                     }
                 }
-                Update::MidiLearning(index) => {
+                Update::MidiLearning(learning) => {
                     if let Some(window) = midi_weak.upgrade() {
-                        window.set_learning(index.map_or(-1, |index| index as i32));
+                        window.set_learning(learning.map_or(-1, |(index, _)| index as i32));
+                        window.set_learning_slot(learning.map_or(-1, |(_, slot)| slot as i32));
                     }
                 }
                 Update::MidiMessage(message) => {
@@ -4262,6 +4309,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     )
                     .into(),
                 );
+                app.set_remaining_clock(
+                    remaining_track_time(status.position_ms, status.duration_ms).into(),
+                );
             }
             let error = status.load_error.as_ref().or(status.output_error.as_ref());
             if shown_error.as_ref() != error {
@@ -4290,6 +4340,13 @@ fn main() -> Result<(), slint::PlatformError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remaining_track_clock_is_bounded_and_uses_track_seconds() {
+        assert_eq!(super::remaining_track_time(1_200, 61_999), "1:00");
+        assert_eq!(super::remaining_track_time(61_999, 61_999), "0:00");
+        assert_eq!(super::remaining_track_time(90_000, 61_999), "0:00");
+        assert_eq!(super::remaining_track_time(0, 960_000), "16:00");
+    }
     #[test]
     fn dropped_loopers_accept_only_container_extensions() {
         use std::path::Path;
@@ -4538,6 +4595,11 @@ mod tests {
                 );
                 let audio = AudioWindow::new().unwrap();
                 let midi = MidiWindow::new().unwrap();
+                midi.set_bindings(ModelRc::new(VecModel::from(vec![MidiRow {
+                    name: "Reproducir / pausar".into(),
+                    first: "Canal 1 · Note 60".into(),
+                    second: "Canal 16 · CC 127".into(),
+                }])));
                 let shortcuts = ShortcutsWindow::new().unwrap();
                 let preferences = PreferencesWindow::new().unwrap();
                 let bpm = BpmWindow::new().unwrap();
@@ -5684,13 +5746,42 @@ mod tests {
         missing.exists = false;
         let choices = vec![tracks[0].clone(), other.clone(), missing];
         let mut rng = rand::rng();
+        let mut played = HashSet::new();
         assert_eq!(
-            random_candidate(&choices, &[0, 1, 2, 99], Some(tracks[0].id), &mut rng)
-                .unwrap()
-                .id,
+            random_candidate(
+                &choices,
+                &[0, 1, 2, 99],
+                Some(tracks[0].id),
+                &mut played,
+                &mut rng
+            )
+            .unwrap()
+            .id,
             other.id
         );
-        assert!(random_candidate(&choices, &[0, 2], Some(tracks[0].id), &mut rng).is_none());
+        assert!(
+            random_candidate(&choices, &[0, 2], Some(tracks[0].id), &mut played, &mut rng)
+                .is_none()
+        );
+        let mut third = other.clone();
+        third.id += 10;
+        let cycle = vec![tracks[0].clone(), other, third];
+        let mut current = cycle[0].id;
+        let mut played = HashSet::from([current]);
+        for expected_seen in 2..=3 {
+            let next = random_candidate(&cycle, &[0, 1, 2], Some(current), &mut played, &mut rng)
+                .unwrap()
+                .id;
+            assert!(!played.contains(&next));
+            played.insert(next);
+            current = next;
+            assert_eq!(played.len(), expected_seen);
+        }
+        let next = random_candidate(&cycle, &[0, 1, 2], Some(current), &mut played, &mut rng)
+            .unwrap()
+            .id;
+        assert_ne!(next, current);
+        assert_eq!(played, HashSet::from([current]));
         assert_eq!(tracks[0].audio_storage, "embedded");
         assert!(!tracks[0].source_managed);
         assert_eq!(

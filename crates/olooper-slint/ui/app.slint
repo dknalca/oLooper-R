@@ -38,7 +38,8 @@ export struct TablistRow {
 
 export struct MidiRow {
     name: string,
-    binding: string,
+    first: string,
+    second: string,
 }
 
 export struct ImportLogRow {
@@ -174,6 +175,8 @@ component TransportPrimary inherits HorizontalBox {
     in property <bool> playing;
     in property <bool> library-open;
     in property <string> clock;
+    in property <string> remaining-clock;
+    private property <bool> show-remaining: false;
     callback play-track();
     callback pause-track();
     callback stop-track();
@@ -192,7 +195,11 @@ component TransportPrimary inherits HorizontalBox {
     Action { text: "Pista siguiente"; icon: @image-url("icons/next.svg"); enabled: root.library-open; clicked => { root.navigate-track(1); } }
     Action { text: "Siguiente pista aleatoria"; icon: @image-url("icons/shuffle.svg"); enabled: root.loaded; clicked => { root.random-now(); } }
     Rectangle { width: 1px; background: Theme.border; }
-    Cell { text: root.clock; font-family: "monospace"; font-size: 11px; }
+    Action {
+        text: root.show-remaining ? "Restante −" + root.remaining-clock : root.clock;
+        accessible-label: root.show-remaining ? "Mostrar tiempo transcurrido y duración" : "Mostrar tiempo restante de la pista";
+        clicked => { root.show-remaining = !root.show-remaining; }
+    }
 }
 
 component CueAction inherits Action {
@@ -600,9 +607,9 @@ export component AudioWindow inherits Window {
 
 export component MidiWindow inherits Window {
     title: "Asignación MIDI";
-    preferred-width: 660px;
+    preferred-width: 720px;
     preferred-height: 620px;
-    min-width: 540px;
+    min-width: 610px;
     min-height: 480px;
     background: Theme.app;
     init => { Palette.color-scheme = ColorScheme.dark; }
@@ -612,15 +619,28 @@ export component MidiWindow inherits Window {
     in property <string> message: "Conecta una entrada MIDI.";
     in property <string> connected-input;
     in property <int> learning: -1;
+    in property <int> learning-slot: -1;
+    private property <int> activity: -1;
+    public function show-activity(index: int) {
+        root.activity = index;
+        activity-timer.running = false;
+        activity-timer.running = true;
+    }
+    activity-timer := Timer {
+        interval: 450ms;
+        running: false;
+        triggered => { root.activity = -1; self.running = false; }
+    }
     callback refresh();
     callback connect(int);
     callback disconnect();
     callback connect-output(int);
-    callback learn(int);
+    callback learn(int, int);
     callback cancel-learn();
-    callback clear(int);
+    callback clear(int, int);
     callback import-map();
     callback export-map();
+    private property <length> control-width: 205px;
     VerticalBox {
         width: parent.width; height: parent.height;
         padding: 14px; spacing: 6px;
@@ -648,7 +668,14 @@ export component MidiWindow inherits Window {
             Action { text: "Importar mapa…"; enabled: root.connected-input != ""; clicked => { root.import-map(); } }
             Action { text: "Exportar mapa…"; clicked => { root.export-map(); } }
         }
-                             ListView {
+        HorizontalBox {
+            padding-right: 12px;
+            padding: 2px; padding-left: 6px; spacing: 6px;
+            Cell { text: "ACCIÓN"; horizontal-stretch: 1; min-width: 0px; font-size: 10px; font-weight: 700; }
+            Cell { text: "CONTROL 1"; width: root.control-width; font-size: 10px; font-weight: 700; }
+            Cell { text: "CONTROL 2"; width: root.control-width; font-size: 10px; font-weight: 700; }
+        }
+        midi-list := ListView {
             vertical-stretch: 1;
             horizontal-scrollbar-policy: always-off;
             for binding[index] in root.bindings: Rectangle {
@@ -657,28 +684,31 @@ export component MidiWindow inherits Window {
                 height: self.heading-height + 34px;
                 if self.section != "": Cell { x: 4px; y: 0; width: parent.width - 16px; height: 23px; text: parent.section; color: Theme.accent; font-weight: 700; }
                 Rectangle {
-                    y: parent.heading-height; height: 32px; width: parent.width - 10px;
-                    background: root.learning == index ? #193955 : Theme.surface;
+                    y: parent.heading-height; height: 32px; width: parent.width;
+                    background: root.learning == index || root.activity == index ? #193955 : Theme.surface;
                     border-radius: 4px;
                     HorizontalBox {
                         width: parent.width; height: parent.height;
                         padding: 2px; padding-left: 6px; spacing: 6px;
                         Cell { text: binding.name; horizontal-stretch: 1; min-width: 0px; }
-                        Cell { text: binding.binding; width: 220px; }
-                        Action {
-                            text: root.learning == index ? "Cancelar" : "Aprender";
-                            width: 82px;
-                            active: root.learning == index;
-                            enabled: root.connected-input != "";
-                            clicked => { if root.learning == index { root.cancel-learn(); } else { root.learn(index); } }
+                        HorizontalBox {
+                            width: root.control-width; padding: 0px; spacing: 2px;
+                            Cell { text: binding.first == "" ? "Sin asignar" : binding.first; horizontal-stretch: 1; min-width: 0px; }
+                            Action { text: root.learning == index && root.learning-slot == 0 ? "Cancelar" : "Aprender"; width: 72px; active: root.learning == index && root.learning-slot == 0; enabled: root.connected-input != ""; clicked => { if root.learning == index && root.learning-slot == 0 { root.cancel-learn(); } else { root.learn(index, 0); } } }
+                            Action { text: "×"; accessible-label: "Borrar control 1"; width: 28px; enabled: root.connected-input != "" && binding.first != ""; clicked => { root.clear(index, 0); } }
                         }
-                        Action { text: "Borrar"; width: 64px; enabled: root.connected-input != "" && binding.binding != "Sin asignar"; clicked => { root.clear(index); } }
+                        HorizontalBox {
+                            width: root.control-width; padding: 0px; spacing: 2px;
+                            Cell { text: binding.second == "" ? "Sin asignar" : binding.second; horizontal-stretch: 1; min-width: 0px; }
+                            Action { text: root.learning == index && root.learning-slot == 1 ? "Cancelar" : "Aprender"; width: 72px; active: root.learning == index && root.learning-slot == 1; enabled: root.connected-input != "" && binding.first != ""; clicked => { if root.learning == index && root.learning-slot == 1 { root.cancel-learn(); } else { root.learn(index, 1); } } }
+                            Action { text: "×"; accessible-label: "Borrar control 2"; width: 28px; enabled: root.connected-input != "" && binding.second != ""; clicked => { root.clear(index, 1); } }
+                        }
                     }
                 }
             }
         }
         Text { text: root.message; color: root.learning >= 0 ? Theme.accent : Theme.text; wrap: word-wrap; }
-        Cell { text: "Hasta dos controles por acción. Borrar elimina ambos; se recuerdan por entrada."; }
+        Cell { text: "Hasta dos controles por acción. Las columnas se ordenan automáticamente; × elimina solo ese control."; }
     }
 }
 
@@ -851,6 +881,7 @@ export component AppWindow inherits Window {
         && root.drag-y < wave-graph.absolute-position.y + wave-graph.height;
     in property <string> message: "Abre una biblioteca para comenzar.";
     in property <string> clock: "0:00 / 0:00";
+    in property <string> remaining-clock: "0:00";
     in property <bool> loaded: false;
     in property <bool> cue-editable: false;
     in property <bool> cue-ready: false;
@@ -918,7 +949,7 @@ export component AppWindow inherits Window {
     callback refresh-midi();
     callback connect-midi(int);
     callback disconnect-midi();
-    callback learn-midi(int);
+    callback learn-midi(int, int);
     callback select-track(string);
     callback search-tracks(string);
     callback show-playlist(int);
@@ -1212,7 +1243,7 @@ export component AppWindow inherits Window {
                         }
                         if root.loaded: Rectangle {
                             x: 8px; y: 7px; height: 24px;
-                            width: min(max(0px, parent.width - 210px), wave-title.preferred-width + 16px);
+                            width: min(max(0px, parent.width - 310px), wave-title.preferred-width + 16px);
                             background: #0b1018df; border-radius: 4px;
                             wave-title := Cell { x: 8px; width: parent.width - 16px; height: parent.height; text: root.current-track; color: Theme.text; }
                         }
@@ -1227,11 +1258,16 @@ export component AppWindow inherits Window {
                         }
                         if root.loaded: Rectangle {
                             x: parent.width - self.width - 7px; y: 5px;
-                            width: 184px; height: 28px;
+                            width: 284px; height: 28px;
                             background: #0b1018e8; border-radius: 4px;
                             HorizontalBox {
                                 padding: 0px; spacing: 3px; alignment: center;
-                                Cell { text: root.track-bpm > 0 ? Math.round(root.effective-bpm * 10) / 10 + " BPM" : "— BPM"; font-size: 10px; color: #31cfa3; }
+                                Action {
+                                    text: root.track-bpm > 0 ? Math.round(root.track-bpm * 10) / 10 + " → " + Math.round(root.effective-bpm * 10) / 10 + " BPM" : "Ajustar BPM";
+                                    accessible-label: "Ajustar BPM original; se muestra también el BPM efectivo";
+                                    enabled: root.active-key != "" && !root.importing;
+                                    clicked => { root.adjust-track-bpm(root.active-key); }
+                                }
                                 Cell { text: "Pitch"; font-size: 10px; }
                                 Action { text: "−"; accessible-label: "Reducir velocidad un 5 por ciento"; enabled: root.speed > 50; clicked => { root.adjust-speed(-5); } }
                                 Cell { text: Math.round(root.speed) + "%"; width: 33px; horizontal-alignment: center; font-size: 10px; }
@@ -1253,7 +1289,7 @@ export component AppWindow inherits Window {
                     alignment: start; padding: 0px; spacing: 4px;
                     TransportPrimary {
                         loaded: root.loaded; playing: root.playing; library-open: root.library-open;
-                        clock: root.clock;
+                        clock: root.clock; remaining-clock: root.remaining-clock;
                         play-track => { root.play-track(); }
                         pause-track => { root.pause-track(); }
                         stop-track => { root.stop-track(); }

@@ -13,15 +13,46 @@ pub enum MidiCommand {
     Connect(String),
     Disconnect,
     ConnectOutput(Option<String>),
-    Learn(usize),
+    Learn(usize, usize),
     CancelLearn,
-    Clear(usize),
+    Clear(usize, usize),
     Import(PathBuf),
     Export(PathBuf),
 }
 
 type Bindings = HashMap<(MidiMessageKind, u8, u8), usize>;
 type SavedBindings = HashMap<String, Bindings>;
+type Key = (MidiMessageKind, u8, u8);
+
+fn assign_slot(
+    bindings: &mut Bindings,
+    index: usize,
+    slot: usize,
+    key: Key,
+) -> Result<Option<Key>, String> {
+    let keys = action_keys(bindings, index);
+    if slot > 1 || slot > keys.len() {
+        return Err("Asigna primero el control 1.".into());
+    }
+    if let Some(&owner) = bindings.get(&key) {
+        if owner != index {
+            return Err(format!(
+                "Control ya asignado a «{}». Bórralo allí antes de reasignarlo.",
+                ACTION_LABELS[owner]
+            ));
+        }
+        if keys.get(slot) != Some(&key) {
+            return Err("Ese control ya está asignado a la otra columna.".into());
+        }
+        return Ok(None);
+    }
+    let old = keys.get(slot).copied();
+    if let Some(old) = old {
+        bindings.remove(&old);
+    }
+    bindings.insert(key, index);
+    Ok(old)
+}
 const ACTION_IDS: [&str; 20] = [
     "play-pause",
     "stop",
@@ -153,29 +184,42 @@ fn save_bindings(
     }
 }
 
+fn binding_label((kind, channel, number): (MidiMessageKind, u8, u8)) -> String {
+    format!(
+        "Canal {channel} · {} {number}",
+        if kind == MidiMessageKind::Note {
+            "Note"
+        } else {
+            "CC"
+        }
+    )
+}
+
+fn action_keys(bindings: &Bindings, index: usize) -> Vec<(MidiMessageKind, u8, u8)> {
+    let mut keys: Vec<_> = bindings
+        .iter()
+        .filter_map(|(&key, &action)| (action == index).then_some(key))
+        .collect();
+    keys.sort_by_key(|&key| binding_label(key));
+    keys
+}
+
 fn send_bindings(bindings: &Bindings, updates: &mpsc::Sender<Update>) {
     let mut labels = vec![Vec::<String>::new(); ACTION_LABELS.len()];
     for (&(kind, channel, number), &index) in bindings {
         if let Some(label) = labels.get_mut(index) {
-            label.push(format!(
-                "Canal {channel} · {} {number}",
-                if kind == MidiMessageKind::Note {
-                    "Note"
-                } else {
-                    "CC"
-                }
-            ));
+            label.push(binding_label((kind, channel, number)));
         }
     }
     let labels = labels
         .into_iter()
         .map(|mut entries| {
             entries.sort();
-            if entries.is_empty() {
-                "Sin asignar".into()
-            } else {
-                entries.join(" / ")
-            }
+            let mut entries = entries.into_iter();
+            [
+                entries.next().unwrap_or_default(),
+                entries.next().unwrap_or_default(),
+            ]
         })
         .collect();
     let _ = updates.send(Update::MidiBindings(labels));
@@ -285,6 +329,43 @@ mod tests {
             {"kind":"note", "channel":3, "number":1, "action":0}
         ]}});
         assert!(parse_saved(&too_many).is_err());
+    }
+
+    #[test]
+    fn displayed_control_order_identifies_exactly_the_control_to_remove() {
+        let first = (MidiMessageKind::Note, 1, 42);
+        let second = (MidiMessageKind::Cc, 2, 9);
+        let other = (MidiMessageKind::Note, 3, 10);
+        let mut bindings = Bindings::from([(second, 0), (first, 0), (other, 1)]);
+        let ordered = action_keys(&bindings, 0);
+        assert_eq!(ordered, vec![first, second]);
+        let (sender, receiver) = mpsc::channel();
+        send_bindings(&bindings, &sender);
+        let Update::MidiBindings(labels) = receiver.recv().unwrap() else {
+            panic!("expected labels")
+        };
+        assert_eq!(labels[0], [binding_label(first), binding_label(second)]);
+        bindings.remove(&ordered[1]);
+        assert_eq!(action_keys(&bindings, 0), vec![first]);
+        assert_eq!(bindings.get(&other), Some(&1));
+    }
+
+    #[test]
+    fn learn_slot_replaces_only_the_selected_control_and_rejects_conflicts() {
+        let a = (MidiMessageKind::Note, 1, 10);
+        let b = (MidiMessageKind::Note, 1, 20);
+        let c = (MidiMessageKind::Note, 1, 30);
+        let other = (MidiMessageKind::Cc, 1, 7);
+        let mut bindings = Bindings::from([(a, 0), (b, 0), (other, 1)]);
+        let before = bindings.clone();
+        assert!(assign_slot(&mut bindings, 0, 0, other).is_err());
+        assert!(assign_slot(&mut bindings, 0, 0, b).is_err());
+        assert_eq!(bindings, before);
+        assert_eq!(assign_slot(&mut bindings, 0, 0, c).unwrap(), Some(a));
+        assert_eq!(action_keys(&bindings, 0), vec![b, c]);
+        assert_eq!(bindings.get(&other), Some(&1));
+        assert_eq!(assign_slot(&mut bindings, 0, 0, b).unwrap(), None);
+        assert!(assign_slot(&mut Bindings::new(), 0, 1, a).is_err());
     }
 }
 
@@ -478,13 +559,19 @@ pub fn worker(
                     let _ = updates.send(Update::MidiMessage("Salida MIDI desconectada.".into()));
                 }
             }
-            Ok(MidiCommand::Learn(index)) => {
-                if manager.connected_input().is_some() && index < ACTION_LABELS.len() {
-                    learning = Some(index);
+            Ok(MidiCommand::Learn(index, slot)) => {
+                if manager.connected_input().is_some() && index < ACTION_LABELS.len() && slot < 2 {
+                    if slot > action_keys(&bindings, index).len() {
+                        let _ = updates
+                            .send(Update::MidiMessage("Asigna primero el control 1.".into()));
+                        continue;
+                    }
+                    learning = Some((index, slot));
                     let _ = updates.send(Update::MidiLearning(learning));
                     let _ = updates.send(Update::MidiMessage(format!(
-                        "{}: pulsa o mueve el control MIDI que quieras asignar.",
-                        ACTION_LABELS[index]
+                        "{} · control {}: pulsa o mueve el control MIDI que quieras asignar.",
+                        ACTION_LABELS[index],
+                        slot + 1
                     )));
                 } else {
                     let _ = updates.send(Update::MidiMessage(
@@ -498,16 +585,12 @@ pub fn worker(
                     let _ = updates.send(Update::MidiMessage("Aprendizaje cancelado.".into()));
                 }
             }
-            Ok(MidiCommand::Clear(index)) => {
-                for key in bindings
-                    .iter()
-                    .filter_map(|(key, value)| (*value == index).then_some(*key))
-                    .collect::<Vec<_>>()
-                {
+            Ok(MidiCommand::Clear(index, slot)) => {
+                if let Some(key) = action_keys(&bindings, index).get(slot).copied() {
                     set_light(&mut manager, key, false);
                     bindings.remove(&key);
                 }
-                if learning == Some(index) {
+                if learning.is_some_and(|(action, _)| action == index) {
                     learning = None;
                     let _ = updates.send(Update::MidiLearning(None));
                 }
@@ -585,28 +668,31 @@ pub fn worker(
                 pressed_cc.remove(&key);
                 continue;
             }
-            if learning == Some(15) && event.kind != MidiMessageKind::Cc {
+            if learning.is_some_and(|(index, _)| index == 15) && event.kind != MidiMessageKind::Cc {
                 let _ = updates.send(Update::MidiMessage(
                     "El encoder de biblioteca necesita un control CC relativo.".into(),
                 ));
                 continue;
             }
-            let encoder = learning.or_else(|| bindings.get(&key).copied()) == Some(15);
+            let encoder = learning
+                .map(|(index, _)| index)
+                .or_else(|| bindings.get(&key).copied())
+                == Some(15);
             if event.kind == MidiMessageKind::Cc && !encoder && !pressed_cc.insert(key) {
                 continue;
             }
-            if let Some(index) = learning.take() {
+            if let Some((index, slot)) = learning.take() {
                 let _ = updates.send(Update::MidiLearning(None));
-                if bindings.get(&key) != Some(&index)
-                    && bindings.values().filter(|&&value| value == index).count() >= 2
-                {
-                    let _ = updates.send(Update::MidiMessage(format!(
-                        "{} ya tiene dos controles. Usa Borrar para reasignarlos.",
-                        ACTION_LABELS[index]
-                    )));
-                    continue;
+                let old = match assign_slot(&mut bindings, index, slot, key) {
+                    Ok(old) => old,
+                    Err(error) => {
+                        let _ = updates.send(Update::MidiMessage(error));
+                        continue;
+                    }
+                };
+                if let Some(old) = old {
+                    set_light(&mut manager, old, false);
                 }
-                let replaced = bindings.insert(key, index);
                 set_light(&mut manager, key, true);
                 send_bindings(&bindings, &updates);
                 save_bindings(
@@ -616,16 +702,12 @@ pub fn worker(
                     settings_path.as_deref(),
                     &updates,
                 );
-                let detail = replaced
-                    .filter(|old| *old != index)
-                    .map_or_else(String::new, |old| {
-                        format!(" Se quitó de «{}».", ACTION_LABELS[old])
-                    });
                 let _ = updates.send(Update::MidiMessage(format!(
-                    "{} asignado: canal {}, control {}.{detail}",
+                    "{} asignado: canal {}, control {}.",
                     ACTION_LABELS[index], event.channel, event.number
                 )));
             } else if let Some(&index) = bindings.get(&key) {
+                let _ = updates.send(Update::MidiActivity(index));
                 let navigation = match index {
                     15 if event.kind == MidiMessageKind::Cc && event.value < 64 => Some(1),
                     15 if event.kind == MidiMessageKind::Cc && event.value > 64 => Some(-1),
