@@ -41,6 +41,12 @@ export struct MidiRow {
     binding: string,
 }
 
+export struct ImportLogRow {
+    item: string,
+    detail: string,
+    error: bool,
+}
+
 global Theme {
     out property <color> app: #0b1018;
     out property <color> surface: #121a26;
@@ -295,6 +301,10 @@ component TrackColumns inherits Rectangle {
     in property <bool> heading;
     in property <bool> selected;
     in property <bool> enabled;
+    in property <bool> show-bpm: true;
+    private property <length> fixed-width: root.show-bpm ? 437px : 367px;
+    out property <length> bpm-hit-x: bpm-cell.x;
+    out property <length> bpm-hit-width: bpm-cell.width;
     callback favorite-clicked();
     callback play-clicked();
     Rectangle {
@@ -309,17 +319,16 @@ component TrackColumns inherits Rectangle {
                 colorize: root.track.available ? Theme.accent : Theme.muted;
             }
             TouchArea {
-                enabled: root.track.available;
                 mouse-cursor: pointer;
                 clicked => { root.play-clicked(); }
             }
         }
     }
-    title-cell := Cell { x: 42px; height: parent.height; text: root.track.title; color: root.selected ? Theme.accent : root.heading || !root.track.available ? Theme.muted : Theme.text; width: max(0px, (root.width - 437px) * 2 / 3); }
+    title-cell := Cell { x: 42px; height: parent.height; text: root.track.title; color: root.selected ? Theme.accent : root.heading || !root.track.available ? Theme.muted : Theme.text; width: max(0px, (root.width - root.fixed-width) * 2 / 3); }
     audio-cell := Cell { x: title-cell.x + title-cell.width + 10px; height: parent.height; text: root.heading ? "AUDIO" : root.track.storage-label; width: 75px; font-size: 9px; }
     format-cell := Cell { x: audio-cell.x + audio-cell.width + 10px; height: parent.height; text: root.heading ? "FORMATO" : root.track.format-label; width: 68px; color: root.heading ? Theme.muted : Theme.accent; font-size: 9px; }
-    looper-cell := Cell { x: format-cell.x + format-cell.width + 10px; height: parent.height; text: root.track.looper; width: max(0px, (root.width - 437px) / 3); }
-    bpm-cell := Cell { x: looper-cell.x + looper-cell.width + 10px; height: parent.height; text: root.track.bpm; color: !root.heading && root.track.bpm != "—" ? #31cfa3 : Theme.muted; width: 60px; horizontal-alignment: right; }
+    looper-cell := Cell { x: format-cell.x + format-cell.width + 10px; height: parent.height; text: root.track.looper; width: max(0px, (root.width - root.fixed-width) / 3); }
+    bpm-cell := Cell { x: looper-cell.x + looper-cell.width + (root.show-bpm ? 10px : 0px); height: parent.height; text: root.track.bpm; color: !root.heading && root.track.bpm != "—" ? #31cfa3 : Theme.muted; width: root.show-bpm ? 60px : 0px; visible: root.show-bpm; horizontal-alignment: right; }
     duration-cell := Cell { x: bpm-cell.x + bpm-cell.width + 10px; height: parent.height; text: root.track.duration; width: 70px; horizontal-alignment: right; }
     Rectangle {
         x: duration-cell.x + duration-cell.width + 10px; width: 50px; height: parent.height;
@@ -331,6 +340,157 @@ component TrackColumns inherits Rectangle {
             icon: root.track.favorite ? @image-url("icons/heart.svg") : @image-url("icons/heart-outline.svg");
             enabled: root.enabled;
             clicked => { root.favorite-clicked(); }
+        }
+    }
+}
+
+export component MissingAudioWindow inherits Window {
+    title: "Audio no encontrado";
+    min-width: 580px; min-height: 285px;
+    background: Theme.app;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    in property <string> track-title;
+    in property <string> expected-path;
+    in property <string> status;
+    in property <bool> has-looper;
+    in property <bool> source-only;
+    in property <bool> restoring;
+    callback find-file();
+    callback remove-entry(bool);
+    callback dismiss();
+
+    VerticalBox {
+        width: parent.width; height: parent.height;
+        padding: 18px; spacing: 10px;
+        Text { text: "No se encuentra «" + root.track-title + "»"; color: Theme.text; font-size: 19px; font-weight: 700; wrap: word-wrap; }
+        Cell { text: "Ruta esperada:"; }
+        Text { text: root.expected-path; color: Theme.muted; wrap: char-wrap; }
+        Text { text: root.status; color: Theme.text; wrap: word-wrap; vertical-stretch: 1; }
+        HorizontalBox {
+            padding: 0px; spacing: 8px; alignment: end;
+            Action { text: "Buscar archivo…"; enabled: !root.restoring; clicked => { root.find-file(); } }
+            if !root.source-only: Action { text: "Quitar pista…"; enabled: !root.restoring; clicked => { root.remove-entry(false); } }
+            if root.has-looper: Action { text: "Quitar looper…"; enabled: !root.restoring; clicked => { root.remove-entry(true); } }
+            Action { text: "Cerrar"; clicked => { root.dismiss(); } }
+        }
+    }
+}
+
+export component BpmBatchWindow inherits Window {
+    title: "Reanálisis de BPM";
+    min-width: 550px; min-height: 330px;
+    preferred-width: 680px; preferred-height: 430px;
+    background: Theme.app;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    in property <string> status;
+    in property <string> detail;
+    in property <float> progress;
+    in property <bool> running;
+    in property <[string]> missing;
+    callback inspect(int);
+    callback cancel();
+    callback dismiss();
+
+    VerticalBox {
+        width: parent.width; height: parent.height;
+        padding: 18px; spacing: 10px;
+        Text { text: "Reanálisis de BPM"; color: Theme.text; font-size: 19px; font-weight: 700; }
+        Text { text: root.status; color: Theme.text; wrap: word-wrap; }
+        Rectangle {
+            height: 6px; background: Theme.raised; border-radius: 3px;
+            Rectangle { width: parent.width * root.progress; height: parent.height; background: Theme.accent; border-radius: 3px; }
+        }
+        Text { text: root.detail; color: Theme.muted; wrap: word-wrap; }
+        Cell { text: "ARCHIVOS AUSENTES · " + root.missing.length; font-weight: 700; }
+        ListView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            for entry[index] in root.missing: Action {
+                height: 32px; width: parent.width;
+                text: entry; left-aligned: true;
+                clicked => { root.inspect(index); }
+            }
+        }
+        HorizontalBox {
+            padding: 0px; spacing: 8px; alignment: end;
+            Action { text: "Cancelar"; enabled: root.running; clicked => { root.cancel(); } }
+            Action { text: "Cerrar"; clicked => { root.dismiss(); } }
+        }
+    }
+}
+
+export component ImportWindow inherits Window {
+    title: "Importación";
+    preferred-width: 650px;
+    preferred-height: 460px;
+    min-width: 480px;
+    min-height: 320px;
+    background: Theme.app;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    in property <string> status;
+    in property <string> item;
+    in property <int> current;
+    in property <int> total;
+    in property <bool> failed;
+    in property <bool> can-cancel;
+    in property <[ImportLogRow]> entries;
+    callback cancel();
+    callback dismiss();
+    callback show-detail(string, string);
+
+    VerticalBox {
+        width: parent.width; height: parent.height;
+        padding: 18px; spacing: 10px;
+        Text { text: root.status; font-size: 19px; font-weight: 700; color: root.failed ? #fca5a5 : Theme.text; }
+        Cell { text: root.item; height: 22px; }
+        if root.total > 0: HorizontalBox {
+            padding: 0px; spacing: 10px;
+            Rectangle {
+                height: 7px; horizontal-stretch: 1;
+                y: (parent.height - self.height) / 2;
+                background: Theme.raised; border-radius: 4px;
+                Rectangle {
+                    width: parent.width * min(1, root.current / max(1, root.total));
+                    height: parent.height; border-radius: 4px; background: Theme.accent;
+                }
+            }
+            Cell { text: root.current + " / " + root.total; }
+        }
+        Cell { text: "Resultados por archivo o pista"; height: 20px; }
+        Rectangle {
+            vertical-stretch: 1; background: Theme.surface; border-radius: 5px;
+            if root.entries.length == 0: Text {
+                width: parent.width; height: parent.height;
+                text: "Los resultados aparecerán aquí."; color: Theme.muted;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+            ListView {
+                horizontal-scrollbar-policy: always-off;
+                for entry in root.entries: Rectangle {
+                    height: 65px; width: parent.width;
+                    background: entry.error ? #381e28 : Theme.surface;
+                    accessible-label: entry.item + ": " + entry.detail;
+                    accessible-role: button;
+                    accessible-action-default => { root.show-detail(entry.item, entry.detail); }
+                    Cell {
+                        x: 10px; y: 4px; width: parent.width - 20px; height: 20px;
+                        text: (entry.error ? "Error · " : "") + entry.item;
+                        color: entry.error ? #fca5a5 : Theme.text;
+                    }
+                    Text {
+                        x: 10px; y: 25px; width: parent.width - 20px; height: 36px;
+                        text: entry.detail; color: Theme.muted; font-size: 12px;
+                        wrap: word-wrap; overflow: elide;
+                    }
+                    Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.border; }
+                    TouchArea { mouse-cursor: pointer; clicked => { root.show-detail(entry.item, entry.detail); } }
+                }
+            }
+        }
+        HorizontalBox {
+            padding: 0px; spacing: 8px; alignment: end;
+            Action { text: "Cancelar importación"; enabled: root.can-cancel; clicked => { root.cancel(); } }
+            Action { text: root.can-cancel ? "Ocultar" : "Cerrar"; clicked => { root.dismiss(); } }
         }
     }
 }
@@ -502,8 +662,9 @@ export component PreferencesWindow inherits Window {
     in-out property <int> waveform-size: 1;
     in-out property <bool> waveform-hidden: false;
     in-out property <bool> show-playlists: true;
+    in-out property <bool> show-library-bpm: true;
     in property <string> message;
-    callback apply(string, int, bool, bool);
+    callback apply(string, int, bool, bool, bool);
     init => { Palette.color-scheme = ColorScheme.dark; }
     VerticalBox {
         width: parent.width; height: parent.height;
@@ -524,10 +685,11 @@ export component PreferencesWindow inherits Window {
         }
         CheckBox { text: "Ocultar la forma de onda"; checked <=> root.waveform-hidden; }
         CheckBox { text: "Mostrar playlists"; checked <=> root.show-playlists; }
+        CheckBox { text: "Mostrar BPM en la biblioteca"; checked <=> root.show-library-bpm; }
         HorizontalBox {
             padding: 0px; spacing: 8px;
             Cell { text: root.message; }
-            Action { text: "Guardar"; clicked => { root.apply(root.idle-seconds, root.waveform-size, root.waveform-hidden, root.show-playlists); } }
+            Action { text: "Guardar"; clicked => { root.apply(root.idle-seconds, root.waveform-size, root.waveform-hidden, root.show-playlists, root.show-library-bpm); } }
         }
     }
 }
@@ -623,6 +785,18 @@ export component AppWindow inherits Window {
     in property <string> current-track: "Selecciona una pista";
     private property <string> wave-menu-key;
     private property <float> wave-menu-position;
+    private property <string> dragged-track;
+    out property <bool> track-dragging: root.dragged-track != "";
+    private property <string> drag-candidate;
+    private property <length> drag-start-x;
+    private property <length> drag-start-y;
+    private property <length> drag-x;
+    private property <length> drag-y;
+    out property <bool> over-waveform: root.dragged-track != "" && root.waveform-height > 0
+        && root.drag-x >= wave-graph.absolute-position.x
+        && root.drag-x < wave-graph.absolute-position.x + wave-graph.width
+        && root.drag-y >= wave-graph.absolute-position.y
+        && root.drag-y < wave-graph.absolute-position.y + wave-graph.height;
     in property <string> message: "Abre una biblioteca para comenzar.";
     in property <string> clock: "0:00 / 0:00";
     in property <bool> loaded: false;
@@ -650,13 +824,14 @@ export component AppWindow inherits Window {
     in property <float> loop-start: 0;
     in property <float> loop-end: 1000;
     in property <int> track-count: 0;
-    in property <int> keyboard-track: -1;
+    in-out property <int> keyboard-track: -1;
     in property <float> position: 0;
     in property <float> speed: 100;
     in property <float> track-bpm: 0;
     in property <int> cover-idle-seconds: 60;
     in property <int> waveform-height: 126;
     in property <bool> show-playlists: true;
+    in property <bool> show-library-bpm: true;
     out property <float> effective-bpm: root.track-bpm * root.speed / 100;
     in property <float> volume: 80;
     private property <bool> loop-controls: false;
@@ -685,6 +860,10 @@ export component AppWindow inherits Window {
     callback toggle-favorite(string);
     callback move-playlist-track(string, int);
     callback cancel-import();
+    callback show-import();
+    callback show-bpm-report();
+    callback reanalyze-library();
+    callback reanalyze-looper(string);
     callback show-looper(string);
     callback delete-looper(string);
     callback delete-track(string);
@@ -714,6 +893,8 @@ export component AppWindow inherits Window {
     in property <int> tablist-offset;
     in property <int> tablist-total;
     in-out property <bool> tablist-open;
+    changed tablist-open => { root.cancel-track-drag(); }
+    changed tracks => { root.cancel-track-drag(); }
     callback volume-change(float);
     callback adjust-speed(float);
     callback toggle-loop();
@@ -725,6 +906,22 @@ export component AppWindow inherits Window {
     callback configure-custom-random(string);
 
     public function focus-shortcuts() { shortcuts.focus(); }
+    public function move-track-drag(x: length, y: length) {
+        if root.drag-candidate != "" && root.waveform-height > 0 &&
+            (root.dragged-track != "" || abs(x - root.drag-start-x) >= 6px || abs(y - root.drag-start-y) >= 6px) {
+            root.drag-x = x;
+            root.drag-y = y;
+            root.dragged-track = root.drag-candidate;
+        }
+    }
+    public function finish-track-drag() {
+        if root.over-waveform { root.select-track(root.dragged-track); }
+        root.cancel-track-drag();
+    }
+    public function cancel-track-drag() {
+        root.drag-candidate = "";
+        root.dragged-track = "";
+    }
     forward-focus: shortcuts;
     init => { Palette.color-scheme = ColorScheme.dark; shortcuts.focus(); }
     MenuBar {
@@ -737,6 +934,8 @@ export component AppWindow inherits Window {
             MenuItem { title: "Abrir biblioteca…"; activated => { root.choose-library(); } }
             MenuItem { title: "Importar archivos…"; enabled: root.library-open && !root.importing; activated => { root.import-files(); } }
             MenuItem { title: "Importar carpeta…"; enabled: root.library-open && !root.importing; activated => { root.import-folder(); } }
+            MenuItem { title: "Ver importación…"; activated => { root.show-import(); } }
+            MenuItem { title: "Ver reanálisis de BPM…"; activated => { root.show-bpm-report(); } }
             MenuItem { title: "Cancelar importación"; enabled: root.import-cancelable; activated => { root.cancel-import(); } }
         }
         Menu {
@@ -763,6 +962,10 @@ export component AppWindow inherits Window {
         width: parent.width; height: parent.height;
         key-pressed(event) => {
             if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
+            if event.text == Key.Escape && root.dragged-track != "" {
+                root.cancel-track-drag();
+                return accept;
+            }
             if event.text == Key.Space && root.loaded {
                 if event.repeat { return accept; }
                 if root.playing { root.pause-track(); } else { root.play-track(); }
@@ -845,7 +1048,7 @@ export component AppWindow inherits Window {
                             Cell { x: 6px; width: parent.width - 12px; height: parent.height; text: root.current-track; }
                         }
                     }
-                    Rectangle {
+                    wave-graph := Rectangle {
                         horizontal-stretch: 1;
                         clip: true;
                         background: Theme.app;
@@ -924,6 +1127,15 @@ export component AppWindow inherits Window {
                             background: #0b1018df; border-radius: 4px;
                             wave-title := Cell { x: 8px; width: parent.width - 16px; height: parent.height; text: root.current-track; color: Theme.text; }
                         }
+                        if root.over-waveform: Rectangle {
+                            width: parent.width; height: parent.height;
+                            background: #183953e8; border-color: Theme.accent; border-width: 2px; border-radius: 4px;
+                            Text {
+                                width: parent.width; height: parent.height;
+                                text: "Suelta el loop para reproducirlo";
+                                color: Theme.text; horizontal-alignment: center; vertical-alignment: center;
+                            }
+                        }
                         if root.loaded: Rectangle {
                             x: parent.width - self.width - 7px; y: 5px;
                             width: 184px; height: 28px;
@@ -996,6 +1208,14 @@ export component AppWindow inherits Window {
                         Action {
                             text: "▦   Todas las pistas"; left-aligned: true; active: root.collection-index == -1; enabled: root.library-open && !root.importing;
                             clicked => { root.tablist-open = false; root.collection-index = -1; root.collection-key = ""; root.collection-label = "Todas las pistas"; root.show-playlist(-1); }
+                            right-clicked => { library-menu.show(); }
+                            library-menu := PopupWindow {
+                                x: 8px; y: 27px; width: 235px; height: 38px;
+                                Rectangle {
+                                    background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 5px;
+                                    Action { x: 4px; y: 4px; text: "Reanalizar BPM de la biblioteca…"; left-aligned: true; enabled: !root.importing; clicked => { library-menu.close(); root.reanalyze-library(); } }
+                                }
+                            }
                         }
                         Action {
                             text: "♥   Favoritas"; left-aligned: true; active: root.collection-index == -2; enabled: root.library-open && !root.importing;
@@ -1081,11 +1301,12 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     looper-menu := PopupWindow {
-                                         x: looper-touch.mouse-x; y: looper-touch.mouse-y; width: 190px; height: 80px;
+                                          x: looper-touch.mouse-x; y: looper-touch.mouse-y; width: 220px; height: 108px;
                                         Rectangle {
                                             background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 5px;
                                              Action { x: 4px; y: 5px; text: "Mostrar pistas"; left-aligned: true; clicked => { root.tablist-open = false; root.collection-index = -3; root.collection-key = looper.key; root.collection-label = looper.title; root.show-looper(looper.key); looper-menu.close(); } }
-                                             Action { x: 4px; y: 37px; text: "Eliminar looper…"; left-aligned: true; enabled: !root.importing && looper.key != "__olooper_custom_audio__"; clicked => { root.delete-looper(looper.key); looper-menu.close(); } }
+                                              Action { x: 4px; y: 37px; text: "Reanalizar BPM del looper…"; left-aligned: true; enabled: !root.importing && looper.key != "__olooper_custom_audio__"; clicked => { looper-menu.close(); root.reanalyze-looper(looper.key); } }
+                                              Action { x: 4px; y: 69px; text: "Eliminar looper…"; left-aligned: true; enabled: !root.importing && looper.key != "__olooper_custom_audio__"; clicked => { root.delete-looper(looper.key); looper-menu.close(); } }
                                         }
                                     }
                                 }
@@ -1097,9 +1318,10 @@ export component AppWindow inherits Window {
                         padding: 0px; spacing: 0px;
                         Rectangle {
                             height: 28px; background: Theme.raised;
-                            TrackColumns {
+                             TrackColumns {
                                 width: library-list.visible-width; height: parent.height;
-                                heading: true;
+                                 heading: true;
+                                 show-bpm: root.show-library-bpm;
                                 track: { title: "PISTA", looper: "LOOPER", duration: "DURACIÓN", bpm: "BPM" };
                             }
                         }
@@ -1108,6 +1330,7 @@ export component AppWindow inherits Window {
                             background: Theme.app;
                             library-list := ListView {
                                 horizontal-scrollbar-policy: always-off;
+                                mouse-drag-pan-enabled: false;
                                 property <int> reveal-index: root.reveal-index;
                                 changed reveal-index => {
                                     if self.reveal-index >= 0 {
@@ -1119,13 +1342,34 @@ export component AppWindow inherits Window {
                                         width: parent.width;
                                         accessible-role: button;
                                         accessible-label: track.title;
-                                        accessible-action-default => { if track.available { root.select-track(track.key); } }
+                                        accessible-action-default => { root.select-track(track.key); }
                                         background: track.key == root.active-key ? #183953 : index == root.keyboard-track ? #253e57 : row-hover.has-hover ? Theme.hover : Math.mod(index, 2) == 0 ? Theme.surface : Theme.app;
                                           row-hover := TouchArea {
-                                              enabled: track.available;
-                                              clicked => { shortcuts.focus(); root.select-track(track.key); }
+                                              property <bool> over-bpm: self.mouse-x >= track-columns.x + track-columns.bpm-hit-x &&
+                                                  self.mouse-x < track-columns.x + track-columns.bpm-hit-x + track-columns.bpm-hit-width;
+                                              mouse-cursor: pointer;
+                                              clicked => {
+                                                  if root.dragged-track == "" {
+                                                      shortcuts.focus();
+                                                      root.keyboard-track = index;
+                                                  }
+                                              }
+                                              double-clicked => {
+                                                  if root.dragged-track == "" {
+                                                      if self.over-bpm {
+                                                          if !root.importing { root.adjust-track-bpm(track.key); }
+                                                      } else {
+                                                          root.select-track(track.key);
+                                                      }
+                                                  }
+                                              }
                                               pointer-event(event) => {
-                                                  if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                                                  if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                                                       root.drag-candidate = self.over-bpm ? "" : track.key;
+                                                      root.drag-start-x = self.absolute-position.x + self.mouse-x;
+                                                      root.drag-start-y = self.absolute-position.y + self.mouse-y;
+                                                      shortcuts.focus();
+                                                  } else if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                                                       track-menu.show();
                                                   }
                                               }
@@ -1148,9 +1392,10 @@ export component AppWindow inherits Window {
                                                   }
                                               }
                                           }
-                                         TrackColumns {
+                                          track-columns := TrackColumns {
                                              width: parent.width; height: parent.height;
-                                             track: track; selected: track.key == root.active-key;
+                                              track: track; selected: track.key == root.active-key;
+                                              show-bpm: root.show-library-bpm;
                                               enabled: !root.importing;
                                               play-clicked => { shortcuts.focus(); root.select-track(track.key); }
                                              favorite-clicked => { root.toggle-favorite(track.key); }

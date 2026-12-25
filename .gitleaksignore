@@ -1,0 +1,5 @@
+# Gitleaks false positives: build artifacts (gitignored) can contain copied
+# source constants that trip the API-key rules.
+crates/olooper-core/target/
+crates/olooper-slint/target/
+crates/olooper-tablist-wry/target/

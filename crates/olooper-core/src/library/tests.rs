@@ -1321,6 +1321,36 @@ fn missing_files_are_flagged() {
 }
 
 #[test]
+fn restores_missing_managed_audio_without_overwriting_or_changing_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let lib = Library::open(temp.path()).unwrap();
+    let backup = temp.path().join("backup.wav");
+    let buffer = wav_buf();
+    let bytes = Library::loop_buffer_to_wav(&buffer);
+    std::fs::write(&backup, &bytes).unwrap();
+    let parent = temp.path().join("Managed");
+    std::fs::create_dir(&parent).unwrap();
+    let audio = parent.join("gone.wav");
+    std::fs::write(&audio, &bytes).unwrap();
+    lib.add_track(
+        "t", "Managed", &audio, "custom", "s", "h", 0, None, None, "wav", &buffer, 0, 0,
+    )
+    .unwrap();
+    let id = lib.list_tracks().unwrap()[0].id;
+    std::fs::remove_file(&audio).unwrap();
+    std::fs::remove_dir(&parent).unwrap();
+    let wrong = temp.path().join("wrong.wav");
+    std::fs::write(&wrong, b"not audio").unwrap();
+    assert!(lib.restore_missing_audio(id, &wrong).is_err());
+    assert!(!parent.exists());
+    lib.restore_missing_audio(id, &backup).unwrap();
+    assert!(lib.playback_request(id).unwrap().decode().is_ok());
+    assert!(lib.restore_missing_audio(id, &backup).is_err());
+    assert_eq!(std::fs::read(&audio).unwrap(), bytes);
+    assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+}
+
+#[test]
 fn sanitize_confines_names() {
     assert_eq!(sanitize_name("../../etc/passwd"), "etc_passwd");
     assert_eq!(sanitize_name(""), "untitled");
@@ -1846,11 +1876,34 @@ fn embedded_import_lists_tracks_and_decodes_from_the_managed_source_without_audi
             .samples,
         expected.samples
     );
+    let relocated = root.join("relocated.swf");
+    std::fs::rename(&external_source, &relocated).unwrap();
+    let wrong = root.join("wrong.swf");
+    std::fs::write(&wrong, b"wrong source").unwrap();
+    assert!(external_lib
+        .restore_missing_audio(external_track.id, &wrong)
+        .unwrap_err()
+        .contains("not the original"));
+    external_lib
+        .restore_missing_audio(external_track.id, &relocated)
+        .unwrap();
+    let repaired = external_lib.get_track(external_track.id).unwrap().unwrap();
+    assert_eq!(
+        Path::new(&repaired.file_path),
+        relocated.canonicalize().unwrap()
+    );
+    assert!(external_lib
+        .playback_request(repaired.id)
+        .unwrap()
+        .decode()
+        .is_ok());
     assert_eq!(external_lib.remove_looper(&hash).unwrap(), 1);
+    assert!(!external_source.exists());
     assert!(
-        external_source.is_file(),
+        relocated.is_file(),
         "removing a catalog group must preserve an external source"
     );
+    std::fs::rename(relocated, &external_source).unwrap();
     let extracted_report = external_lib
         .import_sounds_with_cover_and_progress_mode(
             "Extracted without source copy",
@@ -1874,21 +1927,32 @@ fn embedded_import_lists_tracks_and_decodes_from_the_managed_source_without_audi
     assert!(!extracted_track.source_managed);
     assert!(Path::new(&extracted_track.file_path).is_file());
     // Extracted audio remains playable even without the original container.
-    let moved_source = external_source.with_extension("moved");
+    let moved_source = root.join("moved-extracted.swf");
     std::fs::rename(&external_source, &moved_source).unwrap();
     assert!(external_lib
         .playback_request(extracted_track.id)
         .unwrap()
         .decode()
         .is_ok());
-    std::fs::rename(&moved_source, &external_source).unwrap();
+    assert!(external_lib
+        .restore_missing_source(extracted_track.id, &wrong)
+        .is_err());
+    external_lib
+        .restore_missing_source(extracted_track.id, &moved_source)
+        .unwrap();
+    let repaired = external_lib.get_track(extracted_track.id).unwrap().unwrap();
+    assert_eq!(
+        Path::new(&repaired.source_path),
+        moved_source.canonicalize().unwrap()
+    );
+    assert_eq!(repaired.file_path, extracted_track.file_path);
     assert_eq!(external_lib.remove_looper(&hash).unwrap(), 1);
     assert!(
-        external_source.is_file(),
+        moved_source.is_file(),
         "extraction without copying must never take ownership of the input"
     );
     assert!(!Path::new(&extracted_track.file_path).exists());
-    std::fs::remove_file(external_source).unwrap();
+    std::fs::remove_file(moved_source).unwrap();
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -1971,6 +2035,64 @@ fn bpm_update_failure_reports_track_already_inserted() {
     assert_eq!(report.added, 1);
     assert_eq!(report.track_ids.len(), 1);
     assert_eq!(lib.list_tracks().unwrap()[0].id, report.track_ids[0]);
+}
+
+#[test]
+#[ignore = "manual timing of synthetic SWF sound extraction"]
+fn benchmark_import_tempo_parallelism() {
+    let mut buffer = crate::player::LoopBuffer {
+        samples: vec![0; 8000 * 16],
+        channels: 1,
+        rate: 8000,
+    };
+    for (beat, frame) in (0..buffer.samples.len()).step_by(4000).enumerate() {
+        buffer.samples[frame] = if beat % 4 == 0 { 30_000 } else { 15_000 };
+    }
+    let bytes = Library::loop_buffer_to_wav(&buffer);
+    let sounds: Vec<_> = (1..=12)
+        .map(|id| crate::import::swf::Sound {
+            id,
+            format: 0,
+            codec: "wav".into(),
+            sample_count: buffer.frames() as u32,
+            seek_samples: 0,
+            trimmed_leading: 0,
+            frames: bytes.clone(),
+        })
+        .collect();
+    let mut times = [Vec::new(), Vec::new()];
+    for round in 0..10 {
+        let root = tempfile::tempdir().unwrap();
+        let lib = Library::open(root.path()).unwrap();
+        let import = || {
+            lib.import_sounds(
+                "Test",
+                "swf",
+                "synthetic.swf",
+                "test-hash",
+                None,
+                None,
+                &sounds,
+            )
+            .unwrap()
+        };
+        let started = std::time::Instant::now();
+        let report = if round % 2 == 0 {
+            import()
+        } else {
+            crate::import_jobs::with_import_context("benchmark-parallel-tempo", import).unwrap()
+        };
+        times[round % 2].push(started.elapsed());
+        assert_eq!(report.added, sounds.len());
+        assert!(report.failed.is_empty());
+    }
+    for time in &mut times {
+        time.sort_unstable();
+    }
+    eprintln!(
+        "12 synthetic 16s sounds, 5 runs per mode: serial {:?}, parallel {:?} (medians)",
+        times[0][2], times[1][2]
+    );
 }
 
 #[test]
@@ -2287,6 +2409,9 @@ fn reanalysis_updates_existing_loops_without_touching_audio_or_confirmed_bpm() {
     write_wav(&source, &samples, rate);
     let report = lib.import_custom(&[source.to_string_lossy().to_string()]);
     let id = report[0].track_id.unwrap();
+    let preview = lib.analyze_bpm(id).unwrap();
+    assert_eq!(preview.bpm, report[0].bpm);
+    assert!(preview.assumed_meter.is_none());
     lib.update_bpm(id, 97.0, Some(0.2), false).unwrap();
     let original = lib.get_track(id).unwrap().unwrap();
     let bytes = std::fs::read(&original.file_path).unwrap();
@@ -2406,6 +2531,10 @@ fn tablist_unknown_bpm_uses_exact_duration_while_known_catalog_bpm_stays_protect
                 lib.reanalyze_bpm_track(report.track_id.unwrap()).unwrap(),
                 BpmOutcome::Protected
             ));
+        } else {
+            let preview = lib.analyze_bpm(report.track_id.unwrap()).unwrap();
+            assert_eq!(preview.bpm, report.bpm);
+            assert_eq!(preview.assumed_meter.as_deref(), Some("4/4"));
         }
     }
 }

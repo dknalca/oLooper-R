@@ -22,7 +22,26 @@ Esta funcionalidad es distinta de la sugerencia de solo lectura del editor:
 el usuario inicia explícitamente un trabajo por lotes que guarda los nuevos
 resultados automáticos elegibles en el catálogo.
 
-### Implementación actual
+### Aplicación Slint
+
+- Clic derecho sobre un looper o **Todas las pistas** permite iniciar el
+  reanálisis de ese ámbito, sin depender de la búsqueda visible. La recarga
+  del catálogo conserva la pista activa, la colección y la búsqueda.
+- El informe muestra progreso, cancelación, resultados por estado y las
+  rutas ausentes. Se conserva accesible desde **Archivo → Ver reanálisis
+  de BPM…**. Las pistas con BPM manual o de origen siguen protegidas.
+- Se comprueban tanto los archivos de audio como el SWF/EXE original,
+  incluso si quedan pistas extraídas reproducibles. Un mismo contenedor
+  ausente se muestra una sola vez. Cada entrada permite buscar el archivo
+  en el selector de carpetas o quitarla del catálogo tras confirmación.
+  Quitar un contenedor quita el looper y conserva todos los archivos.
+- Para restaurar un contenedor se exige el SHA-256 original. Si no era una
+  copia gestionada se actualizan las referencias al nuevo archivo; si era
+  gestionado, se repone en la biblioteca sin sobrescribir. Las restauraciones
+  de audio extraído verifican formato, canales, frecuencia y duración como
+  en la recuperación desde reproducción.
+
+### Implementación histórica React/Tauri
 
 - Backend: `bpm_jobs.rs` y `library/bpm.rs`, sin migración de esquema.
 - Un job activo global, sin cola de trabajos BPM; snapshot limitado a 100.000 IDs.

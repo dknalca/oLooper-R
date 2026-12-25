@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 mod beattrack;
 #[path = "analysis_loop.rs"]
 mod loop_tempo;
+pub(crate) use loop_tempo::refine_sequence;
 #[path = "analysis_onset.rs"]
 #[cfg(test)]
 mod onset;

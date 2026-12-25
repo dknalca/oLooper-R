@@ -5,7 +5,8 @@
   usuario y validación manual en dispositivos.
 - Fecha: 2026-10-25.
 - Relacionado: specs 010 (biblioteca), 020 (SWF), 095 (importación), 130 (Serato),
-  190 (Tap tempo) y 200 (hardening).
+  190 (Tap tempo), 200 (hardening) y 265 (plan de porting de los detectores de
+  Mixxx a Rust).
 
 ## 1. Petición y objetivo
 
@@ -29,6 +30,141 @@ admitido. La elección se confirma al guardar y no cambia la velocidad del audio
 
 ### Estado de esta pasada
 
+- Calibración pendiente: reunir loops con BPM verificados por escucha o fuente
+  fiable y conservar un conjunto separado de validación que no se use para
+  ajustar pesos. Registrar errores exactos, mitad/doble, otros errores y tiempo
+  de análisis; evitar tratar interpretaciones no verificadas como etiquetas.
+- La preferencia automática para loops pasa de 65–150 a **59–175 BPM**,
+  inclusivos. El análisis general conserva su normalización anterior; el rango
+  admitido para metadatos sigue siendo 20–300. Cuando ambas octavas están en el
+  rango preferido, la evidencia y el desempate deciden: no se garantiza 61 en
+  lugar de 122.
+- Dentro de una familia mitad/doble se refuerza el candidato cuyos ataques se
+  alinean con el pulso. Se reduce el peso del respaldo indirecto al comparar
+  familias: una repetición cada dos pulsos es menos concluyente que una
+  coincidencia en el tempo candidato.
+- La misma FFT extrae un indicio de caja al combinar el flujo de 180–500 Hz
+  (cuerpo) y 1.500–5.000 Hz (ataque). Se busca un ataque repetido cada dos
+  pulsos, con contraste entre ambos, como en los golpes 2 y 4 del 4/4. No
+  hace falta que el archivo comience en el primer pulso. Es una pista para
+  desempatar octavas dentro de la familia; no clasifica instrumentos ni se
+  suma directamente a la confianza.
+- Como evidencia adicional de bajo peso, se compara una plantilla flexible
+  de cuatro pulsos con ataques graves de 40–150 Hz, la envolvente de caja y,
+  cuando existen, agudos de 6–14 kHz. La fase del compás se busca libremente;
+  la falta de agudos no invalida el patrón y sin graves o caja no hay voto.
+  Estas bandas no identifican instrumentos ni implican que todos los estilos
+  tengan el mismo patrón. La repetición de caja cada dos pulsos sigue siendo
+  una señal entre varias, no una regla que imponga un BPM.
+- En la prueba sintética de bombo, caja y hi-hat, el indicio favorece 120
+  frente a 60 y 240 BPM. En los sonidos 6, 11 y 16 del SWF de referencia,
+  el detector sigue devolviendo 122/130/130 BPM con confianza de 0,26/0,20/0,25
+  respectivamente. El indicio de caja no basta para resolver esos casos.
+- Evaluación de la fusión experimental descrita en la spec 265, sobre el mismo
+  SWF en solo lectura:
+
+  | Sonido | Antes | Fusión experimental | Referencia |
+  | --- | ---: | ---: | --- |
+  | 6 | 122 | 122 | 61 confirmado |
+  | 11 | 130 | 130 | 65 hipotético |
+  | 16 | 130 | 130 | Sin referencia confirmada |
+
+  La fusión no mejoró estos casos y no se activó en la aplicación. Se conservan
+  sus componentes para pruebas y calibración; no se ha demostrado mejora general.
+- Diagnóstico con el SWF real «The Eighth Wave Looper - REDUX», leído sin
+  modificar biblioteca ni fuente: para los sonidos 6, 11, 16, 21, 26, 31,
+  36, 41 y 46 el detector devolvió respectivamente 266,9; 130; 296,6;
+  133,3; 140; 140; 140; 95,4 y 71 BPM. El usuario confirma 61 BPM para
+  el primero e indica orden creciente; 65 BPM para el segundo es hipótesis,
+  no referencia confirmada. El primero demuestra que no todos los fallos son
+  mitad/doble. En aquella medición se favorecía 65–150 BPM y una prueba de subir
+  la prioridad de compases regulares produjo 122 y 130 para los dos primeros,
+  por lo que se descartó; no se debe aplicar el orden creciente a otros
+  loopers sin una señal explícita. `tests/real_looper_tempo.rs` permite
+  repetir la medición con SWF, hash e IDs proporcionados por el usuario.
+- El usuario ajustó posteriormente los primeros once tempos a 61, 65, 65,
+  66,7, 70, 70, 70, 71, 71, 73 y 77 BPM. El diagnóstico
+  `measure_user_checked_tempos` verifica el hash del SWF, obtiene los sonidos
+  en orden de importación y compara el detector con esas referencias. Antes
+  del desempate por frase devolvía 122, 130, 130, 133,3, 140, 140, 140, 142, 142,
+  73 y 154 BPM: una coincidencia y diez aproximaciones al doble (tolerancia
+  de 0,15 BPM al comparar con la mitad). Son pistas del mismo looper, no
+  un corpus representativo. Una preferencia experimental fuerte por tempos
+  lentos acertó 10/11, pero falló en señales sintéticas a 120 y 128 BPM
+  (60 y 64 respectivamente) y degradó la pista 04; se descartó. No se debe
+  inferir una regla general de mitad de tempo ni de orden creciente.
+  Ejecutar con `OLOOPER_TEMPO_SWF=/ruta/al/archivo.swf cargo test --release
+  --locked --offline --manifest-path crates/olooper-core/Cargo.toml --test
+  real_looper_tempo -- --ignored --nocapture measure_user_checked_tempos`.
+- Con el desempate por frase, la misma medición en release coincide con
+  **11/11** referencias a una décima, con confianza entre 0,20 y 0,457.
+  Es calibración sobre las mismas pistas, no validación independiente.
+  Tras elegir la familia, si ambas octavas existen en 59–175 y el pulso
+  rápido y su caja son débiles, se compara la repetición de energía y
+  flujo espectral a 1, 2, 4 y 8 pulsos rápidos. Ocho equivalen a un compás
+  lento. El cambio no aumenta la confianza. La regresión sintética contrasta
+  patrones sincopados con negras acentuadas a 120, 144 y 160 BPM.
+- El SWF contiene 52 pistas. Se importa en orden de fuente y el usuario indica
+  que la serie de tempos crece aproximadamente por numeración (por ejemplo,
+  pista 31 ≥ pista 30). Se permite que las cinco BPM anteriores del mismo
+  hash, ya analizadas y localmente coherentes, desambigüen una octava cuando
+  la estimación actual es débil. Se conserva la estimación de audio si no hay
+  tendencia demostrable; los valores manuales no forman parte del historial.
+  La regresión real comprueba pistas 30–32 (119, 126, 130) y mantiene 11/11
+  en las primeras etiquetas confirmadas. Esta heurística está ligada a la
+  secuencia del contenedor, no se aplica a audio general ni impone monotonía.
+- Para saltos superiores al 25 % con confianza ≤0,33 que no estén cerca
+  de una octava, se comprueba si hay una única frase de 2ⁿ o 3·2ⁿ compases
+  a ±8 % del último tempo de la serie. Se calcula por duración y se limita
+  la confianza a 0,30. En la importación temporal de Sixth Wave (53 pistas),
+  las pistas 18, 22, 29 y 49 pasan de 228,4/61,3/125/183,8 a 85/92/100/140.
+  Son hipótesis coherentes con el orden indicado, no etiquetas manuales.
+  La 50 pasa de 74 a 148 al recuperarse el contexto; la 51 sigue en 84,1.
+- Mixxx documenta dos alternativas: Queen Mary combina detección de ataques
+  espectrales con seguimiento probabilístico de pulsos, mientras SoundTouch
+  calcula un BPM medio. Véase [guía de analizadores de Mixxx](https://github.com/mixxxdj/mixxx/wiki/Developer-Guide-Analysers)
+  y [configuración Queen Mary](https://raw.githubusercontent.com/mixxxdj/mixxx/2.5.6/src/analyzer/plugins/analyzerqueenmarybeats.cpp).
+  Mixxx y qm-dsp tienen licencia GPL; no se ha copiado ni integrado su código
+  en este proyecto MIT. Una futura implementación propia debe contrastarse con
+  audio real y pruebas sintéticas antes de reemplazar el detector.
+- En el SWF de referencia se probó también una envolvente basada en amplitud
+  RMS en lugar de energía: no corrigió los primeros tres sonidos y cambió
+  otras estimaciones; se descartó. No se ha resuelto la calibración.
+- Experimento posterior: `analysis_spectral.rs` calcula flujo espectral con
+  FFT de 1.024 muestras, ventanas de hasta 16 s y análisis independiente
+  por canal. Pliega ataques sobre fases de pulso y combina esta evidencia
+  con el detector anterior (30/70). No es el rastreador probabilístico de
+  Queen Mary. Las tres primeras pistas reales pasaron de 266,9/130/296,6 a
+  122/130/130 BPM: encuentra mejor la familia pero conserva la ambigüedad
+  de doble tempo frente a 61 y la hipótesis de 65 BPM. No se ha medido
+  precisión general ni latencia de importación en una compilación release;
+  no se debe presentar como solución definitiva.
+- En Slint, el doble clic en la columna BPM abre **Ajustar BPM…** para esa
+  pista sin reproducir. El editor usa el mismo modo que la importación:
+  loop 4/4 para SWF/EXE y Tablist, análisis general para audio personalizado.
+  Los BPM comunicados por Tablist y las etiquetas existentes son valores
+  de origen, distintos de una sugerencia calculada.
+- **Preferencias → Pantalla… → Mostrar BPM en la biblioteca** controla la
+  columna y guarda la elección. Al ocultarla se aprovecha su ancho; el
+  BPM del reproductor y el menú contextual de la pista siguen disponibles.
+- En audio general se suma la energía de las muestras de cada canal antes
+  de combinarlos, sin crear una copia mono. Ambos modos suavizan los ataques
+  a intervalos cercanos a 5 ms y usan la frecuencia efectiva del análisis.
+  En audio general se penalizan coincidencias con menos de dos períodos de
+  solapamiento. Las pruebas cubren 56 señales de pulsos mono y estéreo en
+  contrafase (8, 22,05, 44,1 y 48 kHz), con tolerancia de 0,6 BPM.
+- En frases de un número impar de compases, la repetición cada dos pulsos
+  aporta evidencia indirecta aunque no exista un candidato a medio tempo
+  de compases enteros. Una prueba combina caja retrasada 15 ms y swing
+  en 24 loops de 3, 4, 5 y 8 compases; otra comprueba 21 loops con un 3 %
+  de silencio añadido. Son señales sintéticas, no una medida de precisión
+  en música real. La elección entre medio tempo y doble tempo sigue siendo
+  ambigua cuando el patrón apoya ambos.
+- La envolvente de loops combina el aumento de energía general con una
+  contribución menor de energía de primeras diferencias. Esto da peso
+  a los ataques rápidos de cajas y palmas incluso si el bajo domina.
+  No se identifican instrumentos; un caso sintético comprueba que un
+  contratiempo brillante mantiene el tempo aunque la energía general no cambie.
 - `analysis::estimate_with_context` distingue `GeneralAudio` y `PerfectLoop4_4`.
 - `analysis_loop.rs` genera candidatos exactos por duración entre 20 y 300 BPM,
   agrupa familias mitad/doble y usa evidencia rítmica centrada por canal.
@@ -46,7 +182,29 @@ admitido. La elección se confirma al guardar y no cambia la velocidad del audio
   pistas custom incluidas.
 - La matriz sintética cubre 100 combinaciones de tempo, sample rate y número de
   compases, además de estéreo en oposición de fase, frases de tres/cinco compases,
-  ruido, silencio y ambigüedad. Falta comparación con loops reales del usuario.
+  ruido, silencio y ambigüedad. Falta validación en otros loopers reales.
+- En el núcleo Rust, si la duración discrepa ligeramente con el pulso, el
+  detector admite una corrección de hasta el 4 % del BPM calculado por duración.
+  La corrección exige un pico claramente mejor y evidencia de repetición entre
+  dos y cuatro pulsos; a igualdad de evidencia se favorece la duración exacta.
+  Las regresiones sintéticas incluyen 96, 112,4 y 128 BPM con un pequeño margen
+  de silencio producto de la exportación. La confirmación puede consultar
+  repeticiones más lentas que el rango de candidatos. Una corrección respaldada
+  se puede compartir con una octava vecina antes de comparar la alineación
+  espectral de ambas; evita que el silencio añadido favorezca artificialmente
+  el medio tempo. La regresión de 37,8 BPM con silencio final sigue devolviendo
+  aproximadamente 75,6 BPM.
+- Durante la importación, si hay más de un procesador disponible y las
+  envolventes suman al menos 1 600 muestras, se reparte la tabla de correlación
+  entre el hilo de importación y otro hilo. Ambos leen las mismas envolventes,
+  comprueban cancelación y calculan los mismos valores que en serie. La
+  decodificación, la preparación de archivos y las escrituras del catálogo
+  siguen procesando una pista a la vez, en orden.
+- En Mac Intel, la prueba sintética de extracción de 12 pistas de 16 segundos
+  pasó de 2,00 s a 1,74 s de mediana (cinco ejecuciones por modo, compilación
+  debug; excluye el parseo del contenedor). Se reproduce con
+  `cargo test --locked --manifest-path crates/olooper-core/Cargo.toml benchmark_import_tempo_parallelism -- --ignored --nocapture`.
+  No establece una mejora para todos los formatos, equipos ni compilaciones.
 - `library_analyze_bpm` y `libraryAnalyzeBpm` consultan el detector por ID sin
   modificar catálogo, tags, región de práctica ni reproducción. Solo una
   previsualización puede retener PCM a la vez; si está ocupada se ofrece reintento.
@@ -130,7 +288,7 @@ Puntos delicados del código actual:
 
 - `BpmEstimate` tiene `bpm` y `confidence`.
 - El rango de BPM que aceptan metadatos y backend es **20–300**, distinto del
-  rango preferente automático 65–150. Un 60 o un 240 elegido manualmente es válido.
+  rango preferente automático de loops 59–175. Un 60 o un 240 elegido manualmente es válido.
 - La advertencia de revisión usa confianza `< 0.5` en Sidebar.
 - `bpm_source = 'manual'` protege una elección confirmada; no debe desaparecer por
   reanalizar, importar, cambiar el título o sincronizar metadatos.
@@ -221,7 +379,7 @@ Guía para implementar la clasificación:
 3. Priorizar frases de potencia de dos si la evidencia no distingue las familias.
    Permitir que una evidencia claramente superior seleccione frases de tres,
    seis u otro número de compases; de lo contrario, mantener baja confianza.
-4. Si dentro de una familia hay un representante entre **65 y 150**, preferirlo
+4. Si dentro de una familia hay un representante entre **59 y 175**, preferirlo
    como sugerencia inicial. Esto es una preferencia automática, nunca una
    validación de las elecciones manuales.
 5. Si todavía hay empate, usar una regla determinista documentada (por ejemplo,
@@ -350,7 +508,7 @@ de mitad/doble en varios handlers JSX.
    o permitir introducir/Tap tempo.
 
 Rango y compatibilidad de compases son conceptos distintos. Un 60 BPM puede
-estar fuera del rango preferente automático y seguir siendo una opción válida.
+  estar dentro del rango preferente automático y seguir siendo una opción válida.
 Mantener el campo libre como vía de corrección, también para material no 4/4.
 
 ### Interacción y guardado

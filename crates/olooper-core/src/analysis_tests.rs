@@ -233,6 +233,82 @@ fn exact_loop_durations_recover_fractional_tempi_at_multiple_rates_and_lengths()
 }
 
 #[test]
+fn eight_step_phrases_and_fast_quarter_notes_choose_different_octaves() {
+    for bpm in [120.0, 144.0, 160.0] {
+        let fast = perfect_loop(bpm, 8, 12000, true);
+        assert_eq!(estimate_loop(&fast).bpm, bpm);
+        let mut syncopated = fast.clone();
+        syncopated.samples.fill(0);
+        let step = (720000.0 / bpm).round() as usize;
+        // An eight-step pattern with a quieter subdivision on every step
+        // and a different syncopated accent in each half of the bar.
+        for n in 0..32 {
+            let start = n * step;
+            syncopated.samples[start] = 9000;
+            match n % 8 {
+                0 => syncopated.samples[start] = 30000,
+                3 | 6 => syncopated.samples[start + step / 2] = 25000,
+                _ => {}
+            }
+        }
+        let result = estimate_loop(&syncopated);
+        assert_eq!(result.bpm, bpm / 2.0, "{result:?}");
+        assert!(result.confidence <= 0.49);
+    }
+}
+
+#[test]
+fn established_same_source_tempo_trend_resolves_octaves_but_not_arbitrary_audio() {
+    let mut estimate = BpmEstimate {
+        bpm: 65.0,
+        confidence: 0.3,
+    };
+    refine_sequence(
+        &mut estimate,
+        240.0 * 32.0 / 130.0,
+        &[126.0, 119.0, 119.0, 116.0, 109.0],
+    );
+    assert!((estimate.bpm - 130.0).abs() < 0.1);
+    assert!(estimate.confidence <= 0.3);
+
+    let mut actual_slow = BpmEstimate {
+        bpm: 65.0,
+        confidence: 0.3,
+    };
+    refine_sequence(
+        &mut actual_slow,
+        240.0 * 16.0 / 65.0,
+        &[90.0, 130.0, 80.0, 125.0, 75.0],
+    );
+    assert_eq!(actual_slow.bpm, 65.0);
+}
+
+#[test]
+fn weak_outliers_can_recover_a_regular_phrase_but_not_invent_a_tempo() {
+    let recent = [98.0, 98.0, 96.0, 96.0, 95.0];
+    let refine = |bpm, confidence, seconds| {
+        let mut estimate = BpmEstimate { bpm, confidence };
+        refine_sequence(&mut estimate, seconds, &recent);
+        estimate.bpm
+    };
+    assert_eq!(refine(125.0, 0.26, 19.2), 100.0);
+    assert_eq!(refine(225.0, 0.25, 38.4), 100.0);
+    assert_eq!(refine(66.7, 0.31, 57.6), 100.0);
+    assert_eq!(refine(125.0, 0.48, 19.2), 125.0);
+    assert_eq!(refine(125.0, 0.26, 24.0), 125.0);
+    assert_eq!(refine(95.0, 0.20, 19.2), 95.0);
+}
+
+#[test]
+fn accented_loops_can_use_both_ends_of_the_preferred_range() {
+    // Both tempos have whole-sample beat periods at this rate.
+    for bpm in [59.0, 175.0] {
+        let result = estimate_loop(&perfect_loop(bpm, 4, 20_650, true));
+        assert_eq!(result.bpm, bpm, "{result:?}");
+    }
+}
+
+#[test]
 fn loop_tempo_handles_small_timing_variations_and_offbeat_hits() {
     let rate = 8000;
     let bpm = 93.7;

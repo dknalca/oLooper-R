@@ -642,9 +642,15 @@ pub struct ImportQueue {
     tx: SyncSender<ImportJob>,
 }
 
+const MAX_JOB_ID_BYTES: usize = 128;
+const MAX_IMPORT_PATHS: usize = 10_000;
+const MAX_PATH_BYTES: usize = 32_768;
+const MAX_BATCH_PATH_BYTES: usize = 1024 * 1024;
+const MAX_EARLY_CANCELLATIONS: usize = 32;
+
 /// Cancel an active/queued job or record an early cancellation before enqueue.
 pub fn cancel(job_id: String) -> Result<(), String> {
-    if job_id.is_empty() || job_id.len() > 128 {
+    if job_id.is_empty() || job_id.len() > MAX_JOB_ID_BYTES {
         return Err("invalid import job ID".into());
     }
     let mut jobs = CANCELLED_IMPORTS
@@ -656,9 +662,9 @@ pub fn cancel(job_id: String) -> Result<(), String> {
     } else {
         let mut pending = EARLY_CANCELLATIONS.lock().map_err(|e| e.to_string())?;
         pending.retain(|(id, time)| {
-            id != &job_id && time.elapsed() < std::time::Duration::from_secs(30)
+            id != &job_id && time.elapsed() < crate::cancellation::EARLY_CANCEL_TTL
         });
-        while pending.len() >= 32 {
+        while pending.len() >= MAX_EARLY_CANCELLATIONS {
             pending.pop_front();
         }
         pending.push_back((job_id, std::time::Instant::now()));
@@ -673,15 +679,15 @@ impl ImportQueue {
 
     pub fn enqueue(&self, job: ImportJob) -> Result<(), String> {
         if job.job_id.is_empty()
-            || job.job_id.len() > 128
+            || job.job_id.len() > MAX_JOB_ID_BYTES
             || job.paths.is_empty()
-            || job.paths.len() > 10_000
-            || job.paths.iter().any(|path| path.len() > 32768)
-            || job.paths.iter().map(String::len).sum::<usize>() > 1024 * 1024
+            || job.paths.len() > MAX_IMPORT_PATHS
+            || job.paths.iter().any(|path| path.len() > MAX_PATH_BYTES)
+            || job.paths.iter().map(String::len).sum::<usize>() > MAX_BATCH_PATH_BYTES
             || job
                 .cover_path
                 .as_ref()
-                .is_some_and(|path| path.len() > 32768)
+                .is_some_and(|path| path.len() > MAX_PATH_BYTES)
         {
             return Err("invalid import job".into());
         }
@@ -693,6 +699,8 @@ impl ImportQueue {
             return Err("import job ID already in use".into());
         }
         let id = job.job_id.clone();
+        // Register before sending so the worker and cancel() can always find
+        // an accepted job. Undo registration if the queue rejects it.
         jobs.insert(id.clone(), false);
         if let Err(error) = self.tx.try_send(job) {
             jobs.remove(&id);
@@ -702,11 +710,21 @@ impl ImportQueue {
     }
 }
 
-struct JobContext<'a>(&'a str);
+/// Clears thread-local and registered job state on return or panic.
+struct JobContext<'a> {
+    job_id: &'a str,
+}
+
+impl<'a> JobContext<'a> {
+    fn enter(job_id: &'a str) -> Self {
+        IMPORT_CONTEXT.with(|context| *context.borrow_mut() = Some(job_id.to_owned()));
+        Self { job_id }
+    }
+}
 
 impl Drop for JobContext<'_> {
     fn drop(&mut self) {
-        import_unmark_cancelled(self.0);
+        import_unmark_cancelled(self.job_id);
         IMPORT_CONTEXT.with(|context| *context.borrow_mut() = None);
     }
 }
@@ -714,7 +732,7 @@ impl Drop for JobContext<'_> {
 /// Run a frontend-owned import batch with the same cancellation context as the
 /// queue worker. The caller must use a unique ID for each batch.
 pub fn with_import_context<T>(id: &str, run: impl FnOnce() -> T) -> Result<T, String> {
-    if id.is_empty() || id.len() > 128 {
+    if id.is_empty() || id.len() > MAX_JOB_ID_BYTES {
         return Err("invalid import job ID".into());
     }
     if IMPORT_CONTEXT.with(|context| context.borrow().is_some()) {
@@ -730,8 +748,7 @@ pub fn with_import_context<T>(id: &str, run: impl FnOnce() -> T) -> Result<T, St
         }
         jobs.insert(id.to_owned(), false);
     }
-    IMPORT_CONTEXT.with(|context| *context.borrow_mut() = Some(id.to_owned()));
-    let _context = JobContext(id);
+    let _context = JobContext::enter(id);
     Ok(run())
 }
 
@@ -739,8 +756,7 @@ pub fn with_import_context<T>(id: &str, run: impl FnOnce() -> T) -> Result<T, St
 /// terminal event and recovering per-job panics; context cleanup is automatic.
 pub fn worker_loop(rx: Receiver<ImportJob>, mut run: impl FnMut(&ImportJob)) {
     for job in rx {
-        IMPORT_CONTEXT.with(|context| *context.borrow_mut() = Some(job.job_id.clone()));
-        let _context = JobContext(&job.job_id);
+        let _context = JobContext::enter(&job.job_id);
         run(&job);
     }
 }

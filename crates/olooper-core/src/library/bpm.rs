@@ -34,7 +34,41 @@ fn identity(path: &str) -> Result<(u64, Option<std::time::SystemTime>), String> 
 }
 
 impl Library {
-    /// Preview the complete canonical loop. Never persist a BPM, normalize tags,
+    pub(super) fn refine_container_tempo(
+        &self,
+        id: i64,
+        source_type: &str,
+        hash: &str,
+        buffer: &crate::audio::LoopBuffer,
+        estimate: &mut crate::analysis::BpmEstimate,
+    ) {
+        if !matches!(source_type, "swf" | "exe") || hash.is_empty() || estimate.confidence > 0.49 {
+            return;
+        }
+        // Use insertion order, never playlist order, title or SWF character ID.
+        // Missing BPM or unavailable context leaves the audio estimate intact.
+        let Ok(mut statement) = self.conn.prepare_cached(
+            "SELECT bpm FROM tracks WHERE source_hash=?1 AND source_type=?2
+             AND bpm_source='analyzed' AND id<?3
+             ORDER BY id DESC LIMIT 5",
+        ) else {
+            return;
+        };
+        let Ok(rows) = statement.query_map(rusqlite::params![hash, source_type, id], |r| {
+            r.get::<_, f64>(0)
+        }) else {
+            return;
+        };
+        if let Ok(recent) = rows.collect::<Result<Vec<_>, _>>() {
+            crate::analysis::refine_sequence(
+                estimate,
+                buffer.frames() as f64 / f64::from(buffer.rate),
+                &recent,
+            );
+        }
+    }
+
+    /// Preview the complete canonical audio with its import analysis mode. Never persist a BPM, normalize tags,
     /// or alter the playing/practice region, including for embedded sources.
     pub fn analyze_bpm(&self, id: i64) -> Result<TempoSuggestion, String> {
         let _preview = PREVIEW
@@ -45,14 +79,21 @@ impl Library {
             .ok_or_else(|| format!("track {id} not found"))?;
         let original_identity = identity(&track.file_path)?;
         let buffer = self.playback_request(id)?.decode()?;
-        let estimate =
-            super::estimate_with_context(&buffer, crate::analysis::TempoContext::PerfectLoop4_4);
+        let is_loop = original_uses_loop_tempo(&track);
+        let mut estimate = if is_loop {
+            super::estimate_with_context(&buffer, crate::analysis::TempoContext::PerfectLoop4_4)
+        } else {
+            super::estimate(&buffer)
+        };
+        if let Some(value) = &mut estimate {
+            self.refine_container_tempo(id, &track.source_type, &track.source_hash, &buffer, value);
+        }
         if identity(&track.file_path)? != original_identity {
             return Err("Audio changed during tempo analysis. Please retry.".into());
         }
         // Recover the integer bar count before UI rounding. At <=15 minutes,
         // the detector's 0.1 BPM rounding cannot move this by half a bar.
-        let bars = estimate.as_ref().map(|value| {
+        let bars = estimate.as_ref().filter(|_| is_loop).map(|value| {
             (value.bpm * buffer.frames() as f64 / (240.0 * f64::from(buffer.rate))).round() as u32
         });
         Ok(TempoSuggestion {
@@ -61,7 +102,7 @@ impl Library {
             confidence: estimate.as_ref().map(|value| value.confidence),
             duration_frames: buffer.frames(),
             sample_rate: buffer.rate,
-            assumed_meter: estimate.as_ref().map(|_| "4/4".into()),
+            assumed_meter: bars.map(|_| "4/4".into()),
             bars,
         })
     }
@@ -70,6 +111,7 @@ impl Library {
         const MAX_TRACKS: usize = 100_000;
         let (sql, parameter) = match scope {
             BpmScope::Library => ("SELECT id FROM tracks WHERE ?1 IS NULL ORDER BY id LIMIT 100001", rusqlite::types::Value::Null),
+            BpmScope::CustomAudio => ("SELECT id FROM tracks WHERE source_type=?1 ORDER BY id LIMIT 100001", "custom".to_string().into()),
             BpmScope::Looper { source_hash } => {
                 if source_hash.is_empty() || source_hash.len() > 256 {
                     return Err("invalid looper hash".into());
@@ -126,9 +168,16 @@ impl Library {
         let estimate =
             super::estimate_with_context(&buffer, crate::analysis::TempoContext::PerfectLoop4_4);
         crate::check_cancelled()?;
-        let Some(estimate) = estimate else {
+        let Some(mut estimate) = estimate else {
             return Ok(BpmOutcome::NoEstimate);
         };
+        self.refine_container_tempo(
+            id,
+            &original.source_type,
+            &original.source_hash,
+            &buffer,
+            &mut estimate,
+        );
         let _guard = self.operations.lock.lock();
         crate::check_cancelled()?;
         self.commit_bpm_analysis(&original, original_identity, estimate)
@@ -163,6 +212,10 @@ impl Library {
             false,
         )?)))
     }
+}
+
+fn original_uses_loop_tempo(track: &Track) -> bool {
+    matches!(track.source_type.as_str(), "swf" | "exe" | "tablist")
 }
 
 #[cfg(test)]

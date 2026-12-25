@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.9.2 — oLooper-R
+
+- Improve ambiguous looper BPM selection with bounded phrase-aware and
+  same-container sequence context; manual and confirmed BPM values remain
+  protected.
+- Add cancellable batch BPM reanalysis and drag-and-drop import improvements.
+- Ship a macOS Universal 2 candidate for Intel and Apple Silicon. The app
+  remains unsigned and unnotarized; Windows installer packaging is separate.
+
 ## 0.9.0 — oLooper-R
 
 - Replace the former React/Tauri application with a native Slint interface, a

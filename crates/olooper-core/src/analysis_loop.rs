@@ -7,12 +7,14 @@
 //! The time spent measuring attacks and correlating them is bounded by the
 //! analysis windows, even for long loops.
 
-use super::{BpmEstimate, DISPLAY_MAX_BPM, DISPLAY_MIN_BPM, ENVELOPE_HZ};
+use super::{BpmEstimate, ENVELOPE_HZ};
 use crate::audio::{LoopBuffer, MAX_DURATION_MS};
 use std::collections::BTreeMap;
 
 const MIN_BPM: f64 = 20.0;
 const MAX_BPM: f64 = 300.0;
+const PREFERRED_MIN_BPM: f64 = 59.0;
+const PREFERRED_MAX_BPM: f64 = 175.0;
 const WINDOW_SECONDS: usize = 16;
 // A small prior for ordinary 1/2/4/8/... bar phrases, not a confidence boost.
 // An irregular phrase with clearly stronger rhythm must still win.
@@ -24,6 +26,10 @@ const MIN_CORRECTION_PEAK: f64 = 0.45;
 const MIN_CORRECTION_GAIN: f64 = 0.18;
 const MIN_REPEAT_SUPPORT: f64 = 0.33;
 const CORRECTED_TEMPO_WEIGHT: f64 = 0.85;
+const OCTAVE_PULSE_WEIGHT: f64 = 0.6;
+const OCTAVE_BACKBEAT_WEIGHT: f64 = 1.15;
+const OCTAVE_DRUM_PATTERN_WEIGHT: f64 = 0.1;
+const INDIRECT_SUPPORT_WEIGHT: f64 = 0.65;
 // Complementary Mixxx-inspired signals (specs/265 §6, Fase 4). Duration
 // candidates remain the only source of BPM: these weights can only re-rank
 // them, never invent a tempo outside the candidate set.
@@ -42,16 +48,27 @@ const WEIGHT_TRACK_VOTE: f64 = 0.05;
 const VOTE_TOLERANCE: f64 = 0.03;
 
 #[derive(Clone, Copy)]
+struct RhythmicCandidate {
+    bars: usize,
+    bpm: f64,
+    correlation: f64,
+}
+
+#[derive(Clone, Copy)]
 struct Candidate {
     bars: usize,
     bpm: f64,
     support: f64,
+    pulse: f64,
+    backbeat: f64,
+    drum_pattern: f64,
 }
 
 struct Family {
     // Removing factors of two groups octave equivalents (3, 6, 12 bars).
     odd_bars: usize,
     representative: Candidate,
+    half: Option<Candidate>,
     support: f64,
     octave_support: f64,
 }
@@ -341,7 +358,98 @@ fn rhythmic_tempo(
 }
 
 fn preferred(bpm: f64) -> bool {
-    (DISPLAY_MIN_BPM..=DISPLAY_MAX_BPM).contains(&bpm)
+    (PREFERRED_MIN_BPM..=PREFERRED_MAX_BPM).contains(&bpm)
+}
+
+/// Recent imported tempos, newest first. Only use an established, locally
+/// smooth run to disambiguate a large jump; small reversals are meaningful.
+pub(crate) fn refine_sequence(estimate: &mut BpmEstimate, duration: f64, recent: &[f64]) {
+    if estimate.confidence > 0.49
+        || recent.len() != 5
+        || !duration.is_finite()
+        || duration <= 0.0
+        || duration > MAX_DURATION_MS as f64 / 1000.0
+        || !recent.iter().copied().all(preferred)
+        || recent
+            .windows(2)
+            .any(|w| !(0.90..=1.15).contains(&(w[0] / w[1])))
+        || recent[0] < recent[4]
+    {
+        return;
+    }
+    let relative = estimate.bpm / recent[0];
+    // A spurious peak can win a different bar family, even outside the
+    // display range. Try common phrases on the exact duration grid when
+    // the audio is weak and the jump is large. Never interpolate a BPM
+    // from the neighbours: require one unambiguous phrase length.
+    let near_octave = (relative * 2.0 - 1.0).abs() <= 0.12 || (relative / 2.0 - 1.0).abs() <= 0.12;
+    if estimate.confidence <= 0.33 && !near_octave && !(0.75..=1.25).contains(&relative) {
+        let expected = recent[0] * duration / 240.0;
+        let first = (expected * 0.92).ceil() as usize;
+        let last = (expected * 1.08).floor() as usize;
+        let mut alternatives = (first.max(1)..=last)
+            .filter(|&bars| {
+                bars.is_power_of_two() || (bars.is_multiple_of(3) && (bars / 3).is_power_of_two())
+            })
+            .map(|bars| bars as f64 * 240.0 / duration)
+            .filter(|&bpm| preferred(bpm));
+        if let (Some(bpm), None) = (alternatives.next(), alternatives.next()) {
+            estimate.bpm = (bpm * 10.0).round() / 10.0;
+            estimate.confidence = estimate.confidence.min(0.30);
+            return;
+        }
+    }
+    if !preferred(estimate.bpm) {
+        return;
+    }
+    if (0.75..=1.30).contains(&relative) {
+        return;
+    }
+    // Reconstruct from frames, not rounded display BPM. Reject fractional
+    // bars, padded cuts and alternatives outside the preferred range.
+    for ratio in [2.0, 0.5, 2.0 / 3.0, 0.75] {
+        let target = estimate.bpm * ratio;
+        let bars = (target * duration / 240.0).round();
+        let bpm = bars * 240.0 / duration;
+        let octave = ratio == 2.0 || ratio == 0.5;
+        let tolerance = if octave { 0.12 } else { 0.04 };
+        if preferred(bpm)
+            && (bpm / target - 1.0).abs() <= 0.002
+            && (bpm / recent[0] - 1.0).abs() <= tolerance
+            && (octave || estimate.confidence <= 0.30)
+        {
+            estimate.bpm = (bpm * 10.0).round() / 10.0;
+            estimate.confidence = estimate.confidence.min(0.30);
+            return;
+        }
+    }
+}
+
+fn adjacent_octaves(bars: usize, other: usize) -> bool {
+    bars == other * 2 || other == bars * 2
+}
+
+fn share_octave_correction(
+    candidate: RhythmicCandidate,
+    family: &[RhythmicCandidate],
+    nominal_bpm: impl Fn(usize) -> f64,
+) -> f64 {
+    if candidate.bpm != nominal_bpm(candidate.bars) {
+        return candidate.bpm;
+    }
+    // A longer lag can resolve export padding when a shorter lag cannot.
+    // Share that correction before comparing attack alignment across octaves.
+    family
+        .iter()
+        .filter(|other| {
+            adjacent_octaves(candidate.bars, other.bars)
+                && other.bpm != nominal_bpm(other.bars)
+                && other.correlation >= candidate.correlation + MIN_CORRECTION_GAIN
+        })
+        .max_by(|left, right| left.correlation.total_cmp(&right.correlation))
+        .map(|other| other.bpm * candidate.bars as f64 / other.bars as f64)
+        .filter(|bpm| (MIN_BPM..=MAX_BPM).contains(bpm))
+        .unwrap_or(candidate.bpm)
 }
 
 /// True when a global vote (SoundTouch BPM or tracked tempo) lands on this
@@ -419,8 +527,16 @@ fn choose_representative(candidates: &[Candidate]) -> Candidate {
         .iter()
         .filter(|candidate| !has_preferred || preferred(candidate.bpm))
         .max_by(|left, right| {
-            left.support
-                .total_cmp(&right.support)
+            // Tight attack alignment and a repeating backbeat help distinguish
+            // a beat from a subdivision or an accent every two beats.
+            let score = |candidate: &Candidate| {
+                candidate.support
+                    + OCTAVE_PULSE_WEIGHT * candidate.pulse.powi(2)
+                    + OCTAVE_BACKBEAT_WEIGHT * candidate.backbeat
+                    + OCTAVE_DRUM_PATTERN_WEIGHT * candidate.drum_pattern
+            };
+            score(left)
+                .total_cmp(&score(right))
                 .then_with(|| {
                     (right.bpm / 100.0)
                         .ln()
@@ -430,6 +546,68 @@ fn choose_representative(candidates: &[Candidate]) -> Candidate {
                 .then_with(|| right.bars.cmp(&left.bars))
         })
         .expect("a tempo family is nonempty")
+}
+
+#[test]
+fn loop_preferred_range_includes_endpoints_without_excluding_other_tempos() {
+    assert!(!preferred(58.9));
+    assert!(preferred(59.0));
+    assert!(preferred(175.0));
+    assert!(!preferred(175.1));
+
+    let candidate = |bpm, support| Candidate {
+        bars: 1,
+        bpm,
+        support,
+        pulse: 0.0,
+        backbeat: 0.0,
+        drum_pattern: 0.0,
+    };
+    // Both octaves are eligible: rhythmic support, not the range, decides.
+    assert_eq!(
+        choose_representative(&[candidate(61.0, 0.9), candidate(122.0, 0.5)]).bpm,
+        61.0
+    );
+    assert_eq!(
+        choose_representative(&[candidate(87.5, 0.5), candidate(175.0, 0.9)]).bpm,
+        175.0
+    );
+    // An out-of-range tempo remains available if there is no preferred one.
+    assert_eq!(choose_representative(&[candidate(200.0, 0.5)]).bpm, 200.0);
+}
+
+// Compare the bar of the slower reading (eight fast beats) with shorter
+// repeats. Only revisit weak pulses; a clear fast beat or backbeat wins.
+fn favors_slower_bar(
+    windows: &[Vec<f32>],
+    spectral: &super::spectral::SpectralEvidence,
+    bpm: f64,
+    lag: f64,
+) -> bool {
+    let repeat = |beats: usize| {
+        let i = (lag * beats as f64).round() as usize;
+        (i.saturating_sub(1).max(1)..=i + 1)
+            .map(|k| correlation_at(windows, k))
+            .fold(0.0, f64::max)
+    };
+    const CLEAR_PULSE: f64 = 0.45;
+    const CLEAR_BACKBEAT: f64 = 0.33;
+    const ENERGY_GAIN: f64 = 0.15;
+    const FLUX_GAIN: f64 = 0.08;
+    let short = repeat(1).max(repeat(2));
+    if short >= CLEAR_PULSE || spectral.backbeat_support(bpm) >= CLEAR_BACKBEAT {
+        return false;
+    }
+    let four = repeat(4);
+    let eight = repeat(8);
+    let flux = |n| spectral.phrase_repeat(bpm, n);
+    let bar_flux = flux(8);
+    // Strong long-range energy, or a recovery at eight after a weak
+    // four-beat repeat with independent spectral confirmation.
+    (eight >= CLEAR_PULSE && eight > short + ENERGY_GAIN)
+        || (bar_flux >= CLEAR_PULSE
+            && ((eight > short && eight > four + ENERGY_GAIN)
+                || bar_flux > flux(1).max(flux(2)).max(flux(4)) + FLUX_GAIN))
 }
 
 pub(super) fn estimate(buf: &LoopBuffer, cancelled: &impl Fn() -> bool) -> Option<BpmEstimate> {
@@ -450,6 +628,7 @@ pub(super) fn estimate(buf: &LoopBuffer, cancelled: &impl Fn() -> bool) -> Optio
         return None;
     }
     const BEATS_PER_BAR_TIMES_SECONDS_PER_MINUTE: f64 = 4.0 * 60.0;
+    let nominal_bpm = |bars| BEATS_PER_BAR_TIMES_SECONDS_PER_MINUTE * bars as f64 / duration;
     let min_bars =
         ((MIN_BPM * duration / BEATS_PER_BAR_TIMES_SECONDS_PER_MINUTE).ceil() as usize).max(1);
     let max_bars = (MAX_BPM * duration / BEATS_PER_BAR_TIMES_SECONDS_PER_MINUTE).floor() as usize;
@@ -469,75 +648,93 @@ pub(super) fn estimate(buf: &LoopBuffer, cancelled: &impl Fn() -> bool) -> Optio
         cancelled,
     )?;
     let spectral = super::spectral::SpectralEvidence::analyze(buf, cancelled)?;
-    let mut candidates: BTreeMap<usize, Vec<Candidate>> = BTreeMap::new();
+    let mut candidates = BTreeMap::<usize, Vec<RhythmicCandidate>>::new();
     for bars in min_bars..=max_bars {
-        let bpm = BEATS_PER_BAR_TIMES_SECONDS_PER_MINUTE * bars as f64 / duration;
+        if cancelled() {
+            return None;
+        }
+        let bpm = nominal_bpm(bars);
         if !(MIN_BPM..=MAX_BPM).contains(&bpm) {
             continue;
         }
         let odd_bars = bars >> bars.trailing_zeros();
-        let (bpm, support) = rhythmic_tempo(&scores, &windows, bpm, 60.0 * envelope_rate);
-        let support = support * 0.7 + spectral.pulse_support(bpm) * 0.3;
+        let (bpm, correlation) = rhythmic_tempo(&scores, &windows, bpm, 60.0 * envelope_rate);
         candidates
             .entry(odd_bars)
             .or_default()
-            .push(Candidate { bars, bpm, support });
-    }
-    let mut families: Vec<Family> = candidates
-        .into_iter()
-        .map(|(odd_bars, candidates)| {
-            let mut representative = choose_representative(&candidates);
-            // Only immediate half/double-time alternatives count as support. A
-            // three-beat subharmonic at 30 BPM is not evidence for a 120 BPM loop.
-            let adjacent_octaves = candidates.iter().filter(|candidate| {
-                candidate.bars == representative.bars * 2
-                    || candidate.bars * 2 == representative.bars
+            .push(RhythmicCandidate {
+                bars,
+                bpm,
+                correlation,
             });
-            // With an odd number of bars there is no half-tempo candidate.
-            // A late snare can still repeat precisely every two beats even
-            // when the intervening kick is too early to match it. Count this
-            // as indirect evidence, never as another candidate bar count.
-            let backbeat = if representative.bars % 2 == 1 {
-                support_at(&scores, 120.0 * envelope_rate / representative.bpm)
+    }
+    let mut families = Vec::with_capacity(candidates.len());
+    for (odd_bars, family) in candidates {
+        let mut candidates = Vec::with_capacity(family.len());
+        for &candidate in &family {
+            if cancelled() {
+                return None;
+            }
+            let bpm = share_octave_correction(candidate, &family, nominal_bpm);
+            let mut correlation = candidate.correlation;
+            if bpm != candidate.bpm {
+                let corrected_support = support_at(&scores, 60.0 * envelope_rate / bpm);
+                correlation = correlation.max(corrected_support * CORRECTED_TEMPO_WEIGHT);
+            }
+            let pulse = spectral.pulse_support(bpm);
+            let pair_repeat = support_at(&scores, 120.0 * envelope_rate / bpm);
+            let backbeat = if preferred(bpm) && pair_repeat > correlation {
+                spectral.backbeat_support(bpm) * (pair_repeat - correlation)
             } else {
                 0.0
             };
-            let octave_support = adjacent_octaves
-                .clone()
-                .map(|candidate| candidate.support)
-                .fold(backbeat, f64::max);
-            let duration_bpm =
-                BEATS_PER_BAR_TIMES_SECONDS_PER_MINUTE * representative.bars as f64 / duration;
-            if representative.bpm == duration_bpm {
-                // An octave can confirm the correction even when the displayed
-                // pulse has little direct evidence (for instance double time).
-                if let Some(corrected) = adjacent_octaves
-                    .filter(|candidate| {
-                        let nominal = BEATS_PER_BAR_TIMES_SECONDS_PER_MINUTE
-                            * candidate.bars as f64
-                            / duration;
-                        candidate.bpm != nominal
-                            && candidate.support >= representative.support + MIN_CORRECTION_GAIN
-                    })
-                    .max_by(|left, right| left.support.total_cmp(&right.support))
-                {
-                    let bpm = corrected.bpm * representative.bars as f64 / corrected.bars as f64;
-                    if (MIN_BPM..=MAX_BPM).contains(&bpm) {
-                        representative.bpm = bpm;
-                    }
-                }
-            }
-            Family {
-                odd_bars,
-                representative,
-                // Indirect evidence alone should not beat a well-supported
-                // competing pulse. For example, a correlation every three
-                // beats is not as strong as a match at the displayed tempo.
-                support: representative.support.max(octave_support * 0.75),
-                octave_support,
-            }
-        })
-        .collect();
+            candidates.push(Candidate {
+                bars: candidate.bars,
+                bpm,
+                support: correlation * 0.7 + pulse * 0.3,
+                pulse,
+                backbeat,
+                drum_pattern: if preferred(bpm) {
+                    spectral.drum_pattern_support(bpm)
+                } else {
+                    0.0
+                },
+            });
+        }
+        let representative = choose_representative(&candidates);
+        // With an odd number of bars there is no half-tempo candidate.
+        // A late snare can still repeat precisely every two beats even
+        // when the intervening kick is too early to match it. Count this
+        // as indirect evidence, never as another candidate bar count.
+        let pair_repeat = if representative.bars % 2 == 1 {
+            support_at(&scores, 120.0 * envelope_rate / representative.bpm)
+        } else {
+            0.0
+        };
+        // Only immediate half/double-time alternatives count as support. A
+        // three-beat subharmonic at 30 BPM is not evidence for a 120 BPM loop.
+        let octave_support = candidates
+            .iter()
+            .filter(|candidate| adjacent_octaves(candidate.bars, representative.bars))
+            .map(|candidate| candidate.support)
+            .fold(pair_repeat, f64::max);
+        families.push(Family {
+            odd_bars,
+            representative,
+            half: candidates.iter().copied().find(|c| {
+                c.bars * 2 == representative.bars
+                    && preferred(c.bpm)
+                    && preferred(representative.bpm)
+            }),
+            // Indirect evidence alone should not beat a well-supported
+            // competing pulse. For example, a correlation every three
+            // beats is not as strong as a match at the displayed tempo.
+            support: representative
+                .support
+                .max(octave_support * INDIRECT_SUPPORT_WEIGHT),
+            octave_support,
+        });
+    }
     families.sort_by(|left, right| {
         right
             .rank()
@@ -570,8 +767,26 @@ pub(super) fn estimate(buf: &LoopBuffer, cancelled: &impl Fn() -> bool) -> Optio
     {
         confidence = confidence.min(0.49);
     }
+    let mut selected = best.representative;
+    if cancelled() {
+        return None;
+    }
+    if let Some(half) = best.half {
+        if (half.bpm * 2.0 / selected.bpm - 1.0).abs() < 0.001
+            && favors_slower_bar(&windows, &spectral, selected.bpm, lag)
+        {
+            selected = half;
+            confidence = confidence.min(0.49);
+            if [lag, lag * 2.0, lag * 4.0]
+                .into_iter()
+                .all(|l| support_at(&scores, l) < MIN_RHYTHM_SUPPORT)
+            {
+                confidence = confidence.min(0.2);
+            }
+        }
+    }
     Some(BpmEstimate {
-        bpm: (best.representative.bpm * 10.0).round() / 10.0,
+        bpm: (selected.bpm * 10.0).round() / 10.0,
         confidence: confidence.clamp(0.0, 1.0),
     })
 }

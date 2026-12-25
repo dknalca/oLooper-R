@@ -14,6 +14,7 @@ pub struct DisplayPreferences {
     pub idle_seconds: u32,
     pub waveform_height: u32,
     pub show_playlists: bool,
+    pub show_library_bpm: bool,
 }
 
 impl Default for DisplayPreferences {
@@ -22,6 +23,7 @@ impl Default for DisplayPreferences {
             idle_seconds: 60,
             waveform_height: 126,
             show_playlists: true,
+            show_library_bpm: true,
         }
     }
 }
@@ -38,6 +40,7 @@ impl DisplayPreferences {
             idle_seconds: idle_seconds as u32,
             waveform_height: waveform_height as u32,
             show_playlists: true,
+            show_library_bpm: true,
         })
     }
 
@@ -58,11 +61,19 @@ impl DisplayPreferences {
         preferences.show_playlists = object
             .get("show_playlists")
             .map_or(Ok(true), |v| v.as_bool().ok_or("show_playlists inválido"))?;
+        preferences.show_library_bpm = object
+            .get("show_library_bpm")
+            .map_or(Ok(true), |v| v.as_bool().ok_or("show_library_bpm inválido"))?;
         Ok(preferences)
     }
 
     pub fn json(self) -> serde_json::Value {
-        serde_json::json!({"idle_seconds": self.idle_seconds, "waveform_height": self.waveform_height, "show_playlists": self.show_playlists})
+        serde_json::json!({
+            "idle_seconds": self.idle_seconds,
+            "waveform_height": self.waveform_height,
+            "show_playlists": self.show_playlists,
+            "show_library_bpm": self.show_library_bpm,
+        })
     }
 }
 
@@ -180,6 +191,7 @@ mod tests {
         let path = dir.path().join("display.json");
         let mut hidden = DisplayPreferences::from_values(0, 0).unwrap();
         hidden.show_playlists = false;
+        hidden.show_library_bpm = false;
         write(&path, &hidden.json()).unwrap();
         assert_eq!(
             DisplayPreferences::parse(&read(&path).unwrap().unwrap()).unwrap(),

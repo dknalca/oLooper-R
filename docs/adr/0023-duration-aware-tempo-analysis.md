@@ -23,8 +23,33 @@ the number of bars and half/double-time interpretation remain ambiguous.
   regions, rounded milliseconds or playback speed.
 - Rank octave families using centered channel-energy onset correlation in at
   most three sixteen-second windows. A small conventional-phrase prior is not
-  confidence evidence. Keep ambiguous estimates reviewable; prefer an octave
-  representative within 65–150 when available.
+  confidence evidence. For `PerfectLoop4_4`, prefer an octave representative
+  within 59–175 BPM when available; the general estimator keeps its own range.
+- Within an octave family, compare beat-aligned spectral attacks and repeating
+  snare-like backbeats as well as overall rhythmic support. Use the existing
+  FFT to combine attack energy in the 180–500 Hz and 1,500–5,000 Hz bands.
+  Check for alternating beat emphasis and a repeat every two beats without
+  assuming the window begins on beat one. The backbeat score only ranks
+  existing octave alternatives and does not directly raise confidence.
+- A low-weight, phase-rotated four-beat template also compares 40–150 Hz
+  attack energy against the snare-like bands; 6–14 kHz attacks provide
+  optional subdivision evidence where available. Frequency bands are not
+  instrument labels, and this template is not a requirement on every loop.
+  It ranks existing octave alternatives, not unrelated duration families.
+- Resolve a possible subdivision only after ranking families. For weak fast
+  pulses without a clear backbeat, compare energy and spectral-flux repeats
+  over one, two, four and eight fast beats in the existing windows. A strong
+  eight-beat pattern may select the existing half-tempo candidate within the
+  preferred range. This cannot raise confidence or change the winning family.
+  The thresholds were calibrated on one looper; fast two-bar patterns can
+  still resemble a slower single bar.
+- During sequential SWF/EXE import and preview, five recent automatically
+  analyzed BPMs from the same source hash may resolve a weak octave if they
+  form a locally coherent rising trend. For weak non-octave outliers it can
+  also select another family when a unique regular phrase fits the duration
+  and recent tempo. This can misread genuine abrupt tempo changes, so cap
+  adjusted confidence at 0.30. Ignore manual BPMs and arbitrary audio.
+  If evidence for trend is absent, keep the standalone estimate.
 - Reanalysis is an explicitly admitted, cancellable job on a separate connection
   owned by the captured library root. Permit one job globally, up to 100,000
   snapshot IDs, sequential decode and bounded error reports.
