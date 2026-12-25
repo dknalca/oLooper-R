@@ -1,0 +1,18 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /crates/olooper-core
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /crates/olooper-slint
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /crates/olooper-tablist-wry
+    schedule:
+      interval: weekly

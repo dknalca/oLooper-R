@@ -17,7 +17,7 @@ midir = "0.10"
 mp4ameta = "0.13"
 parking_lot = "0.12"
 rodio = { version = "0.20", features = ["symphonia-aac", "symphonia-isomp4"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 rusty_mp3 = "1.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,7 +28,7 @@ wsola = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["fs"] }
 
 [dev-dependencies]
 serde_json = "1"

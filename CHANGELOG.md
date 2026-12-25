@@ -18,6 +18,8 @@
 - Ignorar cabeceras Flash sin bloques de audio y distinguir el límite de
   duración del límite de memoria en la decodificación.
 - Subir el límite de duración de práctica a 16:00.
+- Integrar actualizaciones de dependencias y seguridad de la rama principal;
+  mantener el detector de loops de 0.9.3 sin la corrección por orden de pistas.
 
 ## 0.9.2 — macOS Universal 2
 
