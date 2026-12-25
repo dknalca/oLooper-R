@@ -12,7 +12,7 @@ flate2 = "1"
 fs2 = "0.4"
 id3 = "1.17"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-lofty = "0.25"
+lofty = "0.26"
 midir = "0.10"
 mp4ameta = "0.13"
 parking_lot = "0.12"
