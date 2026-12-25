@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 olooper-core = { path = "../olooper-core" }
 rfd = "0.15"
-rand = "0.9"
+rand = "0.10"
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 slint = { version = "=1.12.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "renderer-femtovg", "compat-1-2", "unstable-winit-030"] }
