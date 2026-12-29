@@ -395,26 +395,9 @@ fn wav_from_pcm(payload: &[u8], flags: u8, sample_count: u32, format: u8) -> Opt
     }
     let output_samples = (sample_count as usize).checked_mul(channels)?;
     let pcm_bytes = output_samples.checked_mul(2)?;
-    let mut pcm = Vec::with_capacity(pcm_bytes);
-    if bytes_per_sample == 1 {
-        for &sample in payload {
-            let signed = (i16::from(sample) - 128) << 8;
-            pcm.extend_from_slice(&signed.to_le_bytes());
-        }
-    } else {
-        for bytes in payload.chunks_exact(2) {
-            let raw = [bytes[0], bytes[1]];
-            let sample = if format == FORMAT_UNCOMPRESSED_NATIVE {
-                i16::from_ne_bytes(raw)
-            } else {
-                i16::from_le_bytes(raw)
-            };
-            pcm.extend_from_slice(&sample.to_le_bytes());
-        }
-    }
+    let pcm_len = u32::try_from(pcm_bytes).ok()?;
     let byte_rate = rate.checked_mul(channels as u32)?.checked_mul(2)?;
-    let pcm_len = u32::try_from(pcm.len()).ok()?;
-    let mut wav = Vec::with_capacity(44usize.checked_add(pcm.len())?);
+    let mut wav = Vec::with_capacity(44usize.checked_add(pcm_bytes)?);
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&36u32.checked_add(pcm_len)?.to_le_bytes());
     wav.extend_from_slice(b"WAVEfmt ");
@@ -427,7 +410,28 @@ fn wav_from_pcm(payload: &[u8], flags: u8, sample_count: u32, format: u8) -> Opt
     wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&pcm_len.to_le_bytes());
-    wav.extend_from_slice(&pcm);
+    if bytes_per_sample == 1 {
+        for (index, &sample) in payload.iter().enumerate() {
+            if index % 65536 == 0 && crate::check_cancelled().is_err() {
+                return None;
+            }
+            let signed = (i16::from(sample) - 128) << 8;
+            wav.extend_from_slice(&signed.to_le_bytes());
+        }
+    } else {
+        for (index, bytes) in payload.chunks_exact(2).enumerate() {
+            if index % 65536 == 0 && crate::check_cancelled().is_err() {
+                return None;
+            }
+            let raw = [bytes[0], bytes[1]];
+            let sample = if format == FORMAT_UNCOMPRESSED_NATIVE {
+                i16::from_ne_bytes(raw)
+            } else {
+                i16::from_le_bytes(raw)
+            };
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
     Some(wav)
 }
 
@@ -566,6 +570,7 @@ fn finish_stream(
         return Ok(());
     }
     if stream.malformed {
+        *retained_bytes = retained_bytes.saturating_sub(stream.frames.len());
         skipped.push(SkippedSound {
             id: stream.id,
             format: stream.format,
@@ -582,12 +587,25 @@ fn finish_stream(
         return Ok(());
     }
     if stream.format == FORMAT_UNCOMPRESSED_NATIVE || stream.format == FORMAT_UNCOMPRESSED_LE {
+        let retained_without_stream = retained_bytes.saturating_sub(stream.frames.len());
+        let channels = if stream.flags & 1 != 0 { 2usize } else { 1 };
+        let output_size = (stream.sample_count as usize)
+            .checked_mul(channels)
+            .and_then(|samples| samples.checked_mul(2))
+            .and_then(|bytes| bytes.checked_add(44));
+        if output_size
+            .is_none_or(|size| retained_without_stream.saturating_add(size) > audio_budget)
+        {
+            return Err(SwfError::ResourceLimit);
+        }
         let Some(frames) = wav_from_pcm(
             &stream.frames,
             stream.flags,
             stream.sample_count,
             stream.format,
         ) else {
+            crate::check_cancelled().map_err(|_| SwfError::Cancelled)?;
+            *retained_bytes = retained_without_stream;
             skipped.push(SkippedSound {
                 id: stream.id,
                 format: stream.format,
@@ -595,10 +613,6 @@ fn finish_stream(
             });
             return Ok(());
         };
-        let retained_without_stream = retained_bytes.saturating_sub(stream.frames.len());
-        if retained_without_stream.saturating_add(frames.len()) > audio_budget {
-            return Err(SwfError::ResourceLimit);
-        }
         *retained_bytes = retained_without_stream + frames.len();
         sounds.push(Sound {
             id: stream.id,
@@ -744,6 +758,7 @@ fn parse_body(version: u8, body: &[u8], mode: ParseMode) -> Result<SwfSounds, Sw
                     }
                     Err(sk) => skipped.push(sk),
                 }
+                crate::check_cancelled().map_err(|_| SwfError::Cancelled)?;
             }
             TAG_SOUND_STREAM_HEAD | TAG_SOUND_STREAM_HEAD2 => {
                 if let Some(previous) = stream.take() {

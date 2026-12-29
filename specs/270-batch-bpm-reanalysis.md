@@ -42,8 +42,14 @@ evidencia y guarda sus preferencias en una carpeta separada.
 - Para restaurar un contenedor se exige el SHA-256 original. Si no era una
   copia gestionada se actualizan las referencias al nuevo archivo; si era
   gestionado, se repone en la biblioteca sin sobrescribir. Las restauraciones
-  de audio extraído verifican formato, canales, frecuencia y duración como
-  en la recuperación desde reproducción.
+   de audio verifican formato, canales, frecuencia y duración. Esos datos no
+   prueban identidad: el núcleo exige un hash original coincidente para audio
+   personalizado o una confirmación explícita. Slint advierte y solicita
+   confirmación al seleccionar audio; los contenedores siguen sujetos al hash.
+
+   Pendiente de seguridad: la comprobación de directorios seguida de escritura
+   por ruta no impide una sustitución concurrente de directorios por otro
+   proceso. No se garantiza confinamiento frente a ese atacante.
 
 ### Implementación histórica React/Tauri
 

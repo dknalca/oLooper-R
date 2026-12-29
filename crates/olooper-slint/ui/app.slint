@@ -40,6 +40,8 @@ export struct MidiRow {
     name: string,
     first: string,
     second: string,
+    first-reversed: bool,
+    second-reversed: bool,
 }
 
 export struct ImportLogRow {
@@ -544,12 +546,8 @@ export component ImportWindow inherits Window {
     }
 }
 
-export component AudioWindow inherits Window {
-    title: "Audio Output";
-    preferred-width: 560px;
-    preferred-height: 460px;
+component AudioPanel inherits Rectangle {
     background: Theme.app;
-    init => { Palette.color-scheme = ColorScheme.dark; }
     in property <[string]> devices;
     in property <[string]> pairs;
     in property <[string]> rates;
@@ -605,19 +603,15 @@ export component AudioWindow inherits Window {
     }
 }
 
-export component MidiWindow inherits Window {
-    title: "Asignación MIDI";
-    preferred-width: 720px;
-    preferred-height: 620px;
-    min-width: 610px;
-    min-height: 480px;
+component MidiPanel inherits Rectangle {
     background: Theme.app;
-    init => { Palette.color-scheme = ColorScheme.dark; }
     in property <[string]> inputs;
     in property <[string]> outputs;
+    in-out property <int> output-index <=> outputs.current-index;
     in property <[MidiRow]> bindings;
     in property <string> message: "Conecta una entrada MIDI.";
     in property <string> connected-input;
+    in property <string> last-received;
     in property <int> learning: -1;
     in property <int> learning-slot: -1;
     private property <int> activity: -1;
@@ -638,6 +632,7 @@ export component MidiWindow inherits Window {
     callback learn(int, int);
     callback cancel-learn();
     callback clear(int, int);
+    callback toggle-encoder-reverse(int);
     callback import-map();
     callback export-map();
     private property <length> control-width: 205px;
@@ -668,12 +663,15 @@ export component MidiWindow inherits Window {
             Action { text: "Importar mapa…"; enabled: root.connected-input != ""; clicked => { root.import-map(); } }
             Action { text: "Exportar mapa…"; clicked => { root.export-map(); } }
         }
-        HorizontalBox {
-            padding-right: 12px;
-            padding: 2px; padding-left: 6px; spacing: 6px;
-            Cell { text: "ACCIÓN"; horizontal-stretch: 1; min-width: 0px; font-size: 10px; font-weight: 700; }
-            Cell { text: "CONTROL 1"; width: root.control-width; font-size: 10px; font-weight: 700; }
-            Cell { text: "CONTROL 2"; width: root.control-width; font-size: 10px; font-weight: 700; }
+        Rectangle {
+            height: 24px; background: Theme.raised; border-radius: 4px;
+            HorizontalBox {
+                x: 0px; width: midi-list.visible-width; height: parent.height;
+                padding: 2px; padding-left: 6px; spacing: 6px;
+                Cell { text: "ACCIÓN"; horizontal-stretch: 1; min-width: 0px; font-size: 10px; font-weight: 700; }
+                Cell { text: "CONTROL 1"; width: root.control-width; font-size: 10px; font-weight: 700; }
+                Cell { text: "CONTROL 2"; width: root.control-width; font-size: 10px; font-weight: 700; }
+            }
         }
         midi-list := ListView {
             vertical-stretch: 1;
@@ -681,29 +679,68 @@ export component MidiWindow inherits Window {
             for binding[index] in root.bindings: Rectangle {
                 property <string> section: index == 0 ? "TRANSPORTE" : index == 6 ? "CUE" : index == 10 ? "VOLUMEN" : index == 12 ? "BORRAR CUE" : index == 15 ? "BIBLIOTECA" : "";
                 property <length> heading-height: self.section == "" ? 0px : 23px;
-                height: self.heading-height + 34px;
+                height: self.heading-height + (index == 15 ? 64px : 34px);
                 if self.section != "": Cell { x: 4px; y: 0; width: parent.width - 16px; height: 23px; text: parent.section; color: Theme.accent; font-weight: 700; }
                 Rectangle {
-                    y: parent.heading-height; height: 32px; width: parent.width;
-                    background: root.learning == index || root.activity == index ? #193955 : Theme.surface;
+                    y: parent.heading-height; height: 32px; width: midi-list.visible-width;
+                    background: root.learning == index || root.activity == index ? #193955 : Math.mod(index, 2) == 0 ? Theme.surface : Theme.raised;
                     border-radius: 4px;
                     HorizontalBox {
                         width: parent.width; height: parent.height;
                         padding: 2px; padding-left: 6px; spacing: 6px;
                         Cell { text: binding.name; horizontal-stretch: 1; min-width: 0px; }
                         HorizontalBox {
-                            width: root.control-width; padding: 0px; spacing: 2px;
+                            width: root.control-width; padding: 0px; spacing: 4px;
+                            Rectangle { width: 1px; background: Theme.border; }
                             Cell { text: binding.first == "" ? "Sin asignar" : binding.first; horizontal-stretch: 1; min-width: 0px; }
                             Action { text: root.learning == index && root.learning-slot == 0 ? "Cancelar" : "Aprender"; width: 72px; active: root.learning == index && root.learning-slot == 0; enabled: root.connected-input != ""; clicked => { if root.learning == index && root.learning-slot == 0 { root.cancel-learn(); } else { root.learn(index, 0); } } }
                             Action { text: "×"; accessible-label: "Borrar control 1"; width: 28px; enabled: root.connected-input != "" && binding.first != ""; clicked => { root.clear(index, 0); } }
                         }
                         HorizontalBox {
-                            width: root.control-width; padding: 0px; spacing: 2px;
+                            width: root.control-width; padding: 0px; spacing: 4px;
+                            Rectangle { width: 1px; background: Theme.border; }
                             Cell { text: binding.second == "" ? "Sin asignar" : binding.second; horizontal-stretch: 1; min-width: 0px; }
                             Action { text: root.learning == index && root.learning-slot == 1 ? "Cancelar" : "Aprender"; width: 72px; active: root.learning == index && root.learning-slot == 1; enabled: root.connected-input != "" && binding.first != ""; clicked => { if root.learning == index && root.learning-slot == 1 { root.cancel-learn(); } else { root.learn(index, 1); } } }
                             Action { text: "×"; accessible-label: "Borrar control 2"; width: 28px; enabled: root.connected-input != "" && binding.second != ""; clicked => { root.clear(index, 1); } }
                         }
                     }
+                }
+                if index == 15: HorizontalBox {
+                    y: parent.heading-height + 32px;
+                    width: midi-list.visible-width; height: 28px;
+                    padding: 2px; padding-left: 6px; spacing: 6px;
+                    Cell { text: "Invertir giro del encoder"; horizontal-stretch: 1; min-width: 0px; }
+                    HorizontalBox {
+                        width: root.control-width; padding: 0px;
+                        Action {
+                            text: "REV"; accessible-label: "Invertir giro del control 1";
+                            active: binding.first-reversed;
+                            enabled: root.connected-input != "" && binding.first != "" && root.learning < 0;
+                            clicked => { root.toggle-encoder-reverse(0); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalBox {
+                        width: root.control-width; padding: 0px;
+                        Action {
+                            text: "REV"; accessible-label: "Invertir giro del control 2";
+                            active: binding.second-reversed;
+                            enabled: root.connected-input != "" && binding.second != "" && root.learning < 0;
+                            clicked => { root.toggle-encoder-reverse(1); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 32px; background: Theme.raised; border-radius: 4px;
+            HorizontalBox {
+                padding: 4px; padding-left: 8px; spacing: 10px;
+                Cell { text: "ENTRADA MIDI"; color: Theme.accent; font-size: 10px; font-weight: 700; }
+                Cell {
+                    horizontal-stretch: 1; min-width: 0px;
+                    text: root.connected-input == "" ? "Sin entrada conectada" : root.last-received == "" ? "Mueve o pulsa un control para ver el mensaje." : root.last-received;
                 }
             }
         }
@@ -723,12 +760,7 @@ component ShortcutRow inherits HorizontalBox {
     Cell { text: root.description; color: Theme.text; }
 }
 
-export component PreferencesWindow inherits Window {
-    title: "Preferencias";
-    preferred-width: 560px;
-    preferred-height: 420px;
-    min-width: 540px;
-    min-height: 400px;
+component DisplayPanel inherits Rectangle {
     background: Theme.app;
     in-out property <string> idle-seconds: "60";
     in-out property <int> waveform-size: 1;
@@ -737,7 +769,6 @@ export component PreferencesWindow inherits Window {
     in-out property <bool> show-library-bpm: true;
     in property <string> message;
     callback apply(string, int, bool, bool, bool);
-    init => { Palette.color-scheme = ColorScheme.dark; }
     VerticalBox {
         width: parent.width; height: parent.height;
         padding: 18px; spacing: 9px;
@@ -808,14 +839,8 @@ export component BpmWindow inherits Window {
     }
 }
 
-export component ShortcutsWindow inherits Window {
-    title: "Atajos de teclado";
-    preferred-width: 520px;
-    preferred-height: 550px;
-    min-width: 460px;
-    min-height: 520px;
+component ShortcutsPanel inherits Rectangle {
     background: Theme.app;
-    init => { Palette.color-scheme = ColorScheme.dark; }
     VerticalBox {
         width: parent.width; height: parent.height;
         padding: 18px; spacing: 5px;
@@ -823,6 +848,7 @@ export component ShortcutsWindow inherits Window {
         Cell { text: "REPRODUCCIÓN"; color: Theme.accent; font-size: 10px; font-weight: 700; }
         ShortcutRow { keys: "Espacio"; description: "Reproducir / pausar"; }
         ShortcutRow { keys: "S  ·  R  ·  L"; description: "Parar  ·  aleatorio  ·  activar bucle"; }
+        ShortcutRow { keys: "G"; description: "Activar / desactivar el aviso de rondas"; }
         ShortcutRow { keys: "Mayús + ← / →"; description: "Retroceder / avanzar 5 segundos"; }
         Cell { text: "BIBLIOTECA"; color: Theme.accent; font-size: 10px; font-weight: 700; }
         ShortcutRow { keys: "↑ / ↓"; description: "Navegar por colecciones o pistas"; }
@@ -835,6 +861,105 @@ export component ShortcutsWindow inherits Window {
         ShortcutRow { keys: "1 – 4"; description: "Ir al CUE"; }
         ShortcutRow { keys: "Mayús + 2 – 4"; description: "Borrar CUE de audio extraído"; }
         Cell { text: "Los campos de texto conservan sus propios atajos."; font-size: 10px; }
+    }
+}
+
+export component PreferencesWindow inherits Window {
+    title: "Preferencias";
+    preferred-width: 800px; preferred-height: 700px;
+    min-width: 680px; min-height: 520px;
+    background: Theme.app;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    in-out property <int> tab: 0;
+    in-out property <string> idle-seconds <=> display.idle-seconds;
+    in-out property <int> waveform-size <=> display.waveform-size;
+    in-out property <bool> waveform-hidden <=> display.waveform-hidden;
+    in-out property <bool> show-playlists <=> display.show-playlists;
+    in-out property <bool> show-library-bpm <=> display.show-library-bpm;
+    in property <string> message;
+    in property <[string]> devices;
+    in property <[string]> pairs;
+    in property <[string]> rates;
+    in property <[string]> buffers;
+    in property <float> left-level;
+    in property <float> right-level;
+    in property <string> audio-message;
+    in property <string> current-config;
+    in-out property <int> device-index <=> audio.device-index;
+    in-out property <int> pair-index <=> audio.pair-index;
+    in-out property <int> rate-index <=> audio.rate-index;
+    in-out property <int> buffer-index <=> audio.buffer-index;
+    in property <[string]> inputs;
+    in property <[string]> outputs;
+    in-out property <int> output-index <=> midi.output-index;
+    in property <[MidiRow]> bindings;
+    in property <string> midi-message;
+    in property <string> connected-input;
+    in property <string> last-received;
+    in property <int> learning: -1;
+    in property <int> learning-slot: -1;
+    callback apply(string, int, bool, bool, bool);
+    callback audio-refresh();
+    callback audio-device-changed(int);
+    callback audio-apply(int, string, string, string);
+    callback audio-test(int, string, string, string);
+    callback midi-refresh();
+    callback midi-connect(int);
+    callback midi-disconnect();
+    callback midi-connect-output(int);
+    callback midi-learn(int, int);
+    callback midi-cancel-learn();
+    callback midi-clear(int, int);
+    callback midi-toggle-encoder-reverse(int);
+    callback midi-import-map();
+    callback midi-export-map();
+    callback tab-changed(int);
+    public function show-activity(index: int) { midi.show-activity(index); }
+    VerticalBox {
+        width: parent.width; height: parent.height;
+        padding: 4px; spacing: 4px;
+        HorizontalBox {
+            padding: 4px; spacing: 6px;
+            for entry[index] in ["Pantalla", "Audio", "MIDI", "Atajos"]: Action {
+                text: entry; active: root.tab == index;
+                clicked => { root.tab = index; root.tab-changed(index); }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            display := DisplayPanel {
+                width: parent.width; height: parent.height; visible: root.tab == 0;
+                message: root.message;
+                apply(idle, size, hidden, playlists, bpm) => { root.apply(idle, size, hidden, playlists, bpm); }
+            }
+            audio := AudioPanel {
+                width: parent.width; height: parent.height; visible: root.tab == 1;
+                devices: root.devices; pairs: root.pairs; rates: root.rates; buffers: root.buffers;
+                left-level: root.left-level; right-level: root.right-level;
+                message: root.audio-message; current-config: root.current-config;
+                refresh => { root.audio-refresh(); }
+                device-changed(index) => { root.audio-device-changed(index); }
+                apply(index, channel, rate, buffer) => { root.audio-apply(index, channel, rate, buffer); }
+                test(index, channel, rate, buffer) => { root.audio-test(index, channel, rate, buffer); }
+            }
+            midi := MidiPanel {
+                width: parent.width; height: parent.height; visible: root.tab == 2;
+                inputs: root.inputs; outputs: root.outputs; bindings: root.bindings;
+                message: root.midi-message; connected-input: root.connected-input;
+                last-received: root.last-received; learning: root.learning; learning-slot: root.learning-slot;
+                refresh => { root.midi-refresh(); }
+                connect(index) => { root.midi-connect(index); }
+                disconnect => { root.midi-disconnect(); }
+                connect-output(index) => { root.midi-connect-output(index); }
+                learn(index, slot) => { root.midi-learn(index, slot); }
+                cancel-learn => { root.midi-cancel-learn(); }
+                clear(index, slot) => { root.midi-clear(index, slot); }
+                toggle-encoder-reverse(slot) => { root.midi-toggle-encoder-reverse(slot); }
+                import-map => { root.midi-import-map(); }
+                export-map => { root.midi-export-map(); }
+            }
+            ShortcutsPanel { width: parent.width; height: parent.height; visible: root.tab == 3; }
+        }
     }
 }
 
@@ -890,6 +1015,7 @@ export component AppWindow inherits Window {
     in property <bool> cue-4-set: false;
     in property <bool> playing: false;
     in property <bool> library-open: false;
+    in property <bool> library-opening: false;
     in property <bool> importing: false;
     in property <bool> import-cancelable: false;
     in-out property <bool> idle-cover-visible: false;
@@ -901,6 +1027,8 @@ export component AppWindow inherits Window {
     in property <bool> loop-enabled: true;
     in property <bool> pitch-lock: false;
     in property <bool> random-enabled: false;
+    in property <int> round-guide-bars: 0;
+    in-out property <string> round-guide-input: "16";
     in-out property <int> random-mode: 0;
     in property <string> random-remaining;
     in property <string> practice-time: "00:00";
@@ -1001,6 +1129,9 @@ export component AppWindow inherits Window {
     callback random-now();
     callback configure-random(int);
     callback configure-custom-random(string);
+    callback configure-round-guide(string);
+    callback disable-round-guide();
+    callback toggle-round-guide();
 
     public function focus-shortcuts() { shortcuts.focus(); }
     public function move-track-drag(x: length, y: length) {
@@ -1078,6 +1209,10 @@ export component AppWindow inherits Window {
                 if root.playing { root.pause-track(); } else { root.play-track(); }
                 return accept;
             }
+            if root.loaded && (event.text == "g" || event.text == "G") {
+                if !event.repeat { root.toggle-round-guide(); }
+                return accept;
+            }
             if event.text == Key.Escape && root.tablist-open {
                 root.tablist-open = false;
                 shortcuts.focus();
@@ -1141,6 +1276,21 @@ export component AppWindow inherits Window {
                 if root.tablist-open && root.tablist-total == 0 && !root.tablist-searching {
                     root.search-tablist("", 0);
                 }
+            }
+        }
+        if !root.library-open: HorizontalBox {
+            padding: 8px; spacing: 8px;
+            Cell {
+                horizontal-stretch: 1;
+                text: root.library-opening ? "Abriendo la biblioteca…" : "¿Quieres crear una biblioteca o seleccionar una existente?";
+            }
+            Action {
+                text: "Crear biblioteca…"; enabled: !root.library-opening;
+                clicked => { root.create-library(); }
+            }
+            Action {
+                text: "Seleccionar biblioteca…"; enabled: !root.library-opening;
+                clicked => { root.choose-library(); }
             }
         }
         VerticalBox {
@@ -1311,6 +1461,45 @@ export component AppWindow inherits Window {
                             remaining: root.random-remaining; custom-minutes <=> root.custom-minutes;
                             configure-random(minutes) => { root.configure-random(minutes); }
                             configure-custom-random(minutes) => { root.configure-custom-random(minutes); }
+                        }
+                        Action {
+                            text: root.round-guide-bars > 0 ? "Rondas " + root.round-guide-bars : "Rondas";
+                            active: root.round-guide-bars > 0;
+                            enabled: root.loaded;
+                            accessible-label: "Configurar aviso de rondas de scratch (G para activar o desactivar)";
+                            clicked => { rounds-popup.show(); }
+                            rounds-popup := PopupWindow {
+                                x: 0px; y: 29px; width: 235px; height: 144px;
+                                Rectangle {
+                                    background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 5px;
+                                    VerticalBox {
+                                        padding: 6px; spacing: 4px;
+                                        Cell { text: "Compases por ronda (1–128)"; }
+                                        HorizontalBox {
+                                            padding: 0px; spacing: 4px;
+                                            for bars in [4, 8, 16, 32]: Action {
+                                                text: bars;
+                                                active: root.round-guide-bars == bars;
+                                                clicked => {
+                                                    root.round-guide-input = bars;
+                                                    root.configure-round-guide(root.round-guide-input);
+                                                    rounds-popup.close();
+                                                }
+                                            }
+                                        }
+                                        LineEdit {
+                                            text <=> root.round-guide-input; input-type: number;
+                                            accessible-label: "Compases por ronda";
+                                            accepted => { root.configure-round-guide(root.round-guide-input); rounds-popup.close(); }
+                                        }
+                                        HorizontalBox {
+                                            padding: 0px; spacing: 4px;
+                                            Action { text: "Activar"; clicked => { root.configure-round-guide(root.round-guide-input); rounds-popup.close(); } }
+                                             Action { text: "Desactivar"; enabled: root.round-guide-bars > 0; clicked => { root.disable-round-guide(); rounds-popup.close(); } }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

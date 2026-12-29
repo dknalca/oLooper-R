@@ -90,3 +90,10 @@ cuenta hasta que se completa. Si ya no quedan candidatas sin escuchar en esa
 vista, comienza un ciclo nuevo sin repetir inmediatamente la pista actual.
 Cambiar de biblioteca borra el historial; los cambios de filtro no lo borran,
 pero pueden agotar el ciclo de la vista seleccionada y provocar su reinicio.
+
+Slint prepara por adelantado el candidato de Siguiente y un candidato
+compartido por Random manual y temporizado. Cambiar de pista o de vista
+invalida la elección anticipada. Si se pide el candidato mientras se
+decodifica, el motor reutiliza ese trabajo con los parámetros de la petición
+más reciente. Si Random ya tiene un cambio preparado al final del bucle,
+el botón Random puede adelantar ese cambio con el mismo audio.

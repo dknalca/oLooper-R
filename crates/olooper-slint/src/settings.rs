@@ -149,6 +149,22 @@ pub fn read(path: &Path) -> Result<Option<serde_json::Value>, String> {
         .map_err(|e| e.to_string())
 }
 
+pub fn last_library(preferences: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(value) = read(&preferences.join("library.json"))? else {
+        return Ok(None);
+    };
+    let path: PathBuf = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    if !path.is_absolute() {
+        return Err("La ruta guardada de la biblioteca no es absoluta.".into());
+    }
+    Ok(Some(path))
+}
+
+pub fn remember_library(preferences: &Path, root: &Path) -> Result<(), String> {
+    let value = serde_json::to_value(root).map_err(|error| error.to_string())?;
+    write(&preferences.join("library.json"), &value)
+}
+
 pub fn write(path: &Path, value: &serde_json::Value) -> Result<(), String> {
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_BYTES {

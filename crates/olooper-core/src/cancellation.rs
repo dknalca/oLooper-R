@@ -15,6 +15,7 @@ pub(crate) const EARLY_CANCEL_TTL: Duration = Duration::from_secs(30);
 thread_local! {
     pub static IMPORT_CONTEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     pub static BPM_CONTEXT: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static PREFETCH_CANCELLED: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn bpm_cancelled() -> bool {
@@ -52,6 +53,13 @@ pub fn import_unmark_cancelled(job_id: &str) {
 pub fn check_cancelled() -> Result<(), String> {
     if bpm_cancelled() {
         return Err("BPM analysis cancelled".into());
+    }
+    if PREFETCH_CANCELLED.with(|flag| {
+        flag.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }) {
+        return Err("audio prefetch cancelled".into());
     }
     if IMPORT_CONTEXT.with(|context| context.borrow().as_deref().is_some_and(import_cancelled)) {
         Err("import cancelled".into())

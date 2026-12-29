@@ -1321,6 +1321,14 @@ fn missing_files_are_flagged() {
 }
 
 #[test]
+fn opening_an_existing_library_never_creates_a_missing_database() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(Library::open_existing(temp.path()).is_err());
+    assert!(!temp.path().join("olooper.db").exists());
+    assert!(!temp.path().join("Custom Loops").exists());
+}
+
+#[test]
 fn restores_missing_managed_audio_without_overwriting_or_changing_identity() {
     let temp = tempfile::tempdir().unwrap();
     let lib = Library::open(temp.path()).unwrap();
@@ -1343,7 +1351,15 @@ fn restores_missing_managed_audio_without_overwriting_or_changing_identity() {
     std::fs::write(&wrong, b"not audio").unwrap();
     assert!(lib.restore_missing_audio(id, &wrong).is_err());
     assert!(!parent.exists());
-    lib.restore_missing_audio(id, &backup).unwrap();
+    let other = temp.path().join("other.wav");
+    let mut other_bytes = bytes.clone();
+    let last = other_bytes.len() - 1;
+    other_bytes[last] ^= 0x40;
+    std::fs::write(&other, &other_bytes).unwrap();
+    assert!(lib.restore_missing_audio(id, &other).is_err());
+    assert!(!parent.exists());
+    assert!(lib.restore_missing_audio(id, &backup).is_err());
+    lib.restore_missing_audio_confirmed(id, &backup).unwrap();
     assert!(lib.playback_request(id).unwrap().decode().is_ok());
     assert!(lib.restore_missing_audio(id, &backup).is_err());
     assert_eq!(std::fs::read(&audio).unwrap(), bytes);

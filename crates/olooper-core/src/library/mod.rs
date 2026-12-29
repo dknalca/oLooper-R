@@ -292,13 +292,31 @@ impl Library {
     /// Open (creating) `root/olooper.db`, making the library root, migrating.
     /// One transaction per migration step; version set only on success.
     pub fn open(root: &Path) -> Result<Self, String> {
-        std::fs::create_dir_all(root)
-            .and_then(|()| std::fs::create_dir_all(root.join("Custom Loops")))
-            .map_err(|e| format!("cannot create library dirs: {e}"))?;
+        Self::open_catalog(root, true)
+    }
+
+    /// Open an existing catalog without creating a database if it has vanished.
+    pub fn open_existing(root: &Path) -> Result<Self, String> {
+        Self::open_catalog(root, false)
+    }
+
+    fn open_catalog(root: &Path, create: bool) -> Result<Self, String> {
+        let ensure_custom_loops = || {
+            std::fs::create_dir_all(root.join("Custom Loops"))
+                .map_err(|e| format!("cannot create library dirs: {e}"))
+        };
+        if create {
+            ensure_custom_loops()?;
+        }
         let operations = operations::acquire(root)?;
         let _guard = operations.lock.lock();
-        let conn = Connection::open(root.join("olooper.db"))
+        let mut flags = rusqlite::OpenFlags::default();
+        flags.set(rusqlite::OpenFlags::SQLITE_OPEN_CREATE, create);
+        let conn = Connection::open_with_flags(root.join("olooper.db"), flags)
             .map_err(|e| format!("cannot open library database: {e}"))?;
+        if !create {
+            ensure_custom_loops()?;
+        }
         // Enable foreign key enforcement (off by default in SQLite).
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(|e| format!("cannot enable foreign keys: {e}"))?;
@@ -789,12 +807,22 @@ impl Library {
     /// Restore a user-selected backup without replacing an existing file or
     /// changing the track ID, playlist membership or practice settings.
     pub fn restore_missing_audio(&self, id: i64, replacement: &Path) -> Result<(), String> {
-        self.restore_missing_file(id, replacement, false)
+        self.restore_missing_file(id, replacement, false, false)
+    }
+
+    /// Restore audio whose identity cannot be verified after explicit user consent.
+    /// Format and duration still have to match the catalog.
+    pub fn restore_missing_audio_confirmed(
+        &self,
+        id: i64,
+        replacement: &Path,
+    ) -> Result<(), String> {
+        self.restore_missing_file(id, replacement, false, true)
     }
 
     /// Restore a looper's original container, including for extracted tracks.
     pub fn restore_missing_source(&self, id: i64, replacement: &Path) -> Result<(), String> {
-        self.restore_missing_file(id, replacement, true)
+        self.restore_missing_file(id, replacement, true, false)
     }
 
     fn restore_missing_file(
@@ -802,6 +830,7 @@ impl Library {
         id: i64,
         replacement: &Path,
         source: bool,
+        identity_confirmed: bool,
     ) -> Result<(), String> {
         let _guard = self.operations.lock.lock();
         let track = self.get_track(id)?.ok_or("track no longer exists")?;
@@ -860,6 +889,11 @@ impl Library {
                 return Err(
                     "the replacement audio does not match the stored duration or format".into(),
                 );
+            }
+            if !(track.source_type == "custom" && sha256_hex(&bytes) == track.source_hash)
+                && !identity_confirmed
+            {
+                return Err("the replacement audio identity cannot be verified; explicit confirmation is required".into());
             }
         }
         // The parent may have been deleted. Recreate only normal components

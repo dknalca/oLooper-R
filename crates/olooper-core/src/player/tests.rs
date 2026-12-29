@@ -17,6 +17,59 @@ fn cursor() -> Arc<AtomicUsize> {
 }
 
 #[test]
+fn round_guide_waits_for_loop_boundary_then_counts_across_repetitions() {
+    let config = Arc::new(AtomicU64::new(((120.0f32.to_bits() as u64) << 32) | 2));
+    let buffer = Arc::new(LoopBuffer {
+        samples: vec![0; 2000 * 2],
+        channels: 2,
+        rate: 1000,
+    });
+    let mut source = LoopRegion::new(buffer, 0, 0, 2000, true, cursor());
+    source.round_guide = Some(RoundGuide::new(config.clone(), 1.0));
+    // Two complete bars after the first boundary, not after activation.
+    assert!(source.by_ref().take(6001 * 2).all(|sample| sample == 0));
+    let left = source.next().unwrap();
+    let right = source.next().unwrap();
+    assert_ne!(left, 0);
+    assert_eq!(left, right);
+    config.store(0, Ordering::Relaxed);
+    assert_eq!(source.next(), Some(0));
+    assert_eq!(source.next(), Some(0));
+}
+
+#[test]
+fn round_guide_counts_source_speed_and_stretched_audio() {
+    let config = Arc::new(AtomicU64::new(((120.0f32.to_bits() as u64) << 32) | 1));
+    let mut guide = RoundGuide::new(config.clone(), 0.5);
+    assert_eq!(guide.frame(false, true, 1000, 2.0), 0);
+    assert!(guide.waiting);
+    assert_eq!(guide.frame(true, true, 1000, 2.0), 0);
+    assert!(!guide.waiting);
+    for _ in 0..1999 {
+        assert_eq!(guide.frame(false, true, 1000, 2.0), 0);
+    }
+    // Sine starts at zero; the following frame is the audible signal.
+    assert_eq!(guide.frame(false, true, 1000, 2.0), 0);
+    assert_ne!(guide.frame(false, true, 1000, 2.0), 0);
+    assert_eq!(guide.frame(false, false, 1000, 2.0), 0);
+    assert!(guide.waiting);
+    config.store(
+        ((120.0f32.to_bits() as u64) << 32) | 0x101,
+        Ordering::Relaxed,
+    );
+    assert_eq!(guide.frame(false, true, 1000, 2.0), 0);
+    assert!(guide.waiting);
+}
+
+#[test]
+fn round_guide_uses_the_replacement_buffer_duration() {
+    let track = loaded_for_pitch();
+    let replacement = mono(vec![0; 16]);
+    let source = track.loop_region(replacement, 0, 0, 16, true, cursor());
+    assert_eq!(source.round_guide.unwrap().source_ratio, 0.5);
+}
+
+#[test]
 fn armed_boundary_switch_finishes_all_channels_before_notifying_once() {
     let (tx, rx) = std::sync::mpsc::channel();
     let gate = Arc::new(BoundaryGate {
@@ -111,6 +164,7 @@ fn prepared_audio_is_committed_only_after_the_mixer_reaches_the_old_loop_end() {
         sink: None,
         metronome_sink: None,
         metronome_bpm: None,
+        round_guide: Arc::new(AtomicU64::new(0)),
         output_test_sink: None,
         output_test_resume_playback: false,
         output_test_resume_metronome: false,
@@ -984,6 +1038,42 @@ fn prefetch_decodes_a_candidate_without_changing_the_playing_track() {
 }
 
 #[test]
+fn requesting_an_active_prefetch_reuses_its_decode_and_latest_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("next.wav");
+    // A decode failure lets this exercise the handoff without opening a device.
+    std::fs::write(&path, b"not audio").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut engine = Engine::new(Arc::new(std::sync::RwLock::new(None)), tx);
+    let request = AudioLoadRequest::file("next".into(), path.to_string_lossy().into_owned());
+    engine.cmd_prefetch(request.clone()).unwrap();
+
+    assert!(
+        engine
+            .cmd_load_request(request.clone().at_loop_end(true))
+            .unwrap()
+            .loading
+    );
+    assert!(engine.cmd_load_request(request).unwrap().loading);
+    assert!(!engine.decode_running);
+    assert!(!engine.pending_load.as_ref().unwrap().request.at_loop_end);
+
+    let EngineCmd::PrefetchReady {
+        epoch,
+        request,
+        identity,
+        result,
+    } = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+    else {
+        panic!("expected the original prefetch");
+    };
+    assert!(result.is_err());
+    engine.cmd_prefetch_ready(epoch, request, identity, result);
+    assert!(!engine.status().loading);
+    assert!(engine.status().load_error.is_some());
+}
+
+#[test]
 fn unloading_discards_a_prefetch_from_the_previous_library() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("old-library.wav");
@@ -1169,6 +1259,7 @@ fn loaded_for_pitch() -> Loaded {
             request: std::sync::atomic::AtomicU64::new(0),
             tx: std::sync::mpsc::channel().0,
         }),
+        round_guide: Arc::new(AtomicU64::new(0)),
         pitch_lock: true,
         pitch_pending: true,
         pitch_job: 3,

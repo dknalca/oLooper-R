@@ -96,6 +96,18 @@ fn forward_message(input: &MidiInputInfo, bytes: &[u8], on_message: &impl Fn(Mid
     }
 }
 
+fn forward_with_activity(
+    input: &MidiInputInfo,
+    bytes: &[u8],
+    on_message: &impl Fn(MidiMessage),
+    on_activity: &impl Fn(),
+) {
+    if !bytes.is_empty() {
+        on_activity();
+    }
+    forward_message(input, bytes, on_message);
+}
+
 #[derive(Default)]
 pub struct MidiManager {
     connection: Option<MidiInputConnection<()>>,
@@ -250,6 +262,16 @@ impl MidiManager {
         input_id: &str,
         on_message: impl Fn(MidiMessage) + Send + 'static,
     ) -> Result<MidiInputInfo, String> {
+        self.connect_with_activity(input_id, on_message, || {})
+    }
+
+    /// Also notify the caller of raw input, including messages not mapped to actions.
+    pub fn connect_with_activity(
+        &mut self,
+        input_id: &str,
+        on_message: impl Fn(MidiMessage) + Send + 'static,
+        on_activity: impl Fn() + Send + 'static,
+    ) -> Result<MidiInputInfo, String> {
         self.disconnect();
 
         let mut input = MidiInput::new("oLooper MIDI")
@@ -268,7 +290,7 @@ impl MidiManager {
                 &port,
                 "olooper-midi-input",
                 move |_timestamp, bytes, _| {
-                    forward_message(&callback_info, bytes, &on_message);
+                    forward_with_activity(&callback_info, bytes, &on_message, &on_activity);
                 },
                 (),
             )
@@ -283,6 +305,25 @@ impl MidiManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_unmapped_input_also_reports_activity() {
+        use std::cell::Cell;
+        let input = MidiInputInfo {
+            id: "test".into(),
+            name: "test".into(),
+        };
+        let count = Cell::new(0);
+        let received = Cell::new(0);
+        let on_message = |_: MidiMessage| received.set(received.get() + 1);
+        let on_activity = || count.set(count.get() + 1);
+        forward_with_activity(&input, &[], &on_message, &on_activity);
+        forward_with_activity(&input, &[0x80, 60, 0], &on_message, &on_activity);
+        forward_with_activity(&input, &[0xf8], &on_message, &on_activity);
+        forward_with_activity(&input, &[0x90, 60, 127], &on_message, &on_activity);
+        assert_eq!(count.get(), 3);
+        assert_eq!(received.get(), 1);
+    }
 
     #[test]
     fn led_feedback_uses_discrete_note_and_cc_messages() {

@@ -74,6 +74,6 @@ pub(crate) fn restore(library: &Library, id: i64, source: bool, path: &Path) -> 
     if source {
         library.restore_missing_source(id, path)
     } else {
-        library.restore_missing_audio(id, path)
+        library.restore_missing_audio_confirmed(id, path)
     }
 }

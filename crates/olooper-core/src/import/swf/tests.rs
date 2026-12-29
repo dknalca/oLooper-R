@@ -217,6 +217,49 @@ fn streaming_mp3_blocks_are_assembled() {
 }
 
 #[test]
+fn discarded_stream_releases_its_retained_budget() {
+    let stream = StreamSound {
+        id: 0x8000,
+        format: FORMAT_MP3,
+        flags: 0,
+        sample_count: 10,
+        seek_samples: 0,
+        frames: vec![1; 80],
+        saw_block: true,
+        malformed: true,
+    };
+    let mut retained = 90;
+    let mut sounds = Vec::new();
+    let mut skipped = Vec::new();
+    finish_stream(stream, &mut sounds, &mut skipped, 100, &mut retained).unwrap();
+    assert_eq!(retained, 10);
+    assert!(sounds.is_empty());
+    assert_eq!(skipped.len(), 1);
+}
+
+#[test]
+fn expanded_pcm_stream_is_budgeted_before_conversion() {
+    let stream = StreamSound {
+        id: 0x8000,
+        format: FORMAT_UNCOMPRESSED_LE,
+        flags: 0x0c,
+        sample_count: 100,
+        seek_samples: 0,
+        frames: vec![128; 100],
+        saw_block: true,
+        malformed: false,
+    };
+    let mut retained = 100;
+    let mut sounds = Vec::new();
+    let mut skipped = Vec::new();
+    assert!(matches!(
+        finish_stream(stream, &mut sounds, &mut skipped, 200, &mut retained),
+        Err(SwfError::ResourceLimit)
+    ));
+    assert!(sounds.is_empty());
+}
+
+#[test]
 fn bit_reader_matches_msb_first_reference_at_every_width_and_offset() {
     let data: Vec<u8> = (0..64).map(|index| (index * 37 + 11) as u8).collect();
     for offset in 0..8 {

@@ -7,6 +7,21 @@ Options…**, with assignments remembered locally.
 
 ## User-visible behavior
 
+- Slint: **Marcar / desmarcar Favoritos** actúa sobre la pista cargada;
+  reemplaza la acción MIDI Parar, sin afectar a los controles normales de
+  transporte. Las asignaciones antiguas a Parar no se reasignan a Favoritos.
+  Al importar un mapa portable se omite `stop` y se conservan las demás
+  asignaciones; el nuevo identificador es `toggle-favorite`.
+- Slint muestra **Control 1** y **Control 2** en columnas por acción. El
+  monitor **Entrada MIDI** al pie muestra el último Note On o CC recibido,
+  con canal, número, velocidad o valor y asignación, aunque no esté mapeado.
+- La asignación MIDI se encuentra en la pestaña MIDI de Preferencias; el
+  acceso de menú existente abre directamente esa pestaña.
+- La salida MIDI aplicada se guarda por identificador y se reconecta al iniciar
+  o al actualizar dispositivos. Si falta, se conserva como no disponible para
+  reintentarlo sin seleccionar otra salida; elegir «Sin salida» la desactiva.
+- Cualquier mensaje recibido por la entrada conectada cuenta como actividad y
+  oculta la portada ampliada, incluso si no está asignado a una acción.
 - List available MIDI inputs, connect one input at a time, disconnect it, and
   restore the selected input on the next app launch when it is still available.
   USB and Bluetooth devices are supported when the operating system exposes
@@ -27,8 +42,11 @@ Options…**, with assignments remembered locally.
   collection. Intro enters a collection and then loads/plays the selected loop;
   Back returns from loops to the collection level and is a no-op at the
   collection level. Loop navigation wraps: moving up from the first loop selects
-  the last, and moving down from the last selects the first. Encoder values below
-  64 move down, values above 64 move up, and 0/64 are ignored.
+   the last, and moving down from the last selects the first. Encoder values below
+   64 move down, values above 64 move up, and 0/64 are ignored.
+  En Slint, **REV** invierte el giro de cada control del encoder por separado.
+  Se guarda por dispositivo y viaja en el mapa MIDI como `reversed: true` en
+  la asignación del encoder; los mapas anteriores conservan el sentido normal.
 - Assignments and the selected input/output IDs persist in local application storage;
   no SQLite migration is required.
 - MIDI Options includes a preset selector with **Load preset**, **Save preset**,

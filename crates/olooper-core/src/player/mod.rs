@@ -6,7 +6,7 @@
 //! lazily so loop math and other unit tests can run headless.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -69,6 +69,77 @@ pub struct LoopRegion {
     speed_control: Arc<AtomicU32>,
     boundary_gate: Option<Arc<BoundaryGate>>,
     boundary_finished: bool,
+    round_guide: Option<RoundGuide>,
+}
+
+/// Audio-thread state. Configuration is atomically published by the engine;
+/// the count starts only at the next loop boundary.
+struct RoundGuide {
+    config: Arc<AtomicU64>,
+    observed: u64,
+    waiting: bool,
+    elapsed: f64,
+    source_ratio: f64,
+    beep_frame: u32,
+    beep_sample: i16,
+}
+
+impl RoundGuide {
+    fn new(config: Arc<AtomicU64>, source_ratio: f64) -> Self {
+        Self {
+            config,
+            observed: 0,
+            waiting: true,
+            elapsed: 0.0,
+            source_ratio,
+            beep_frame: 0,
+            beep_sample: 0,
+        }
+    }
+
+    fn frame(&mut self, wrapped: bool, enabled: bool, rate: u32, advance: f64) -> i16 {
+        let config = self.config.load(Ordering::Relaxed);
+        if config != self.observed {
+            self.observed = config;
+            self.waiting = true;
+            self.elapsed = 0.0;
+            self.beep_frame = 0;
+        }
+        let bars = (config & 0xff) as u32;
+        let bpm = f32::from_bits((config >> 32) as u32) as f64;
+        if bars == 0 || !enabled || rate == 0 {
+            self.waiting = true;
+            self.elapsed = 0.0;
+            self.beep_frame = 0;
+            return 0;
+        }
+        if self.waiting {
+            if !wrapped {
+                return 0;
+            }
+            self.waiting = false;
+        } else {
+            self.elapsed += advance * self.source_ratio;
+            let period = rate as f64 * 60.0 * 4.0 * bars as f64 / bpm;
+            if self.elapsed >= period {
+                self.elapsed -= period;
+                self.beep_frame = 1;
+            }
+        }
+        if self.beep_frame == 0 {
+            return 0;
+        }
+        let index = self.beep_frame - 1;
+        let length = (rate / 20).max(1);
+        if index >= length {
+            self.beep_frame = 0;
+            return 0;
+        }
+        self.beep_frame += 1;
+        let envelope = 1.0 - index as f64 / length as f64;
+        (8000.0 * envelope * (std::f64::consts::TAU * 880.0 * index as f64 / rate as f64).sin())
+            as i16
+    }
 }
 
 struct BoundaryGate {
@@ -97,6 +168,7 @@ impl LoopRegion {
             speed_control: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             boundary_gate: None,
             boundary_finished: false,
+            round_guide: None,
         };
         s.cursor.store(from, Ordering::Relaxed);
         s
@@ -131,6 +203,7 @@ impl Iterator for LoopRegion {
                 }
             }
         }
+        let wrapped = self.enabled && frame >= self.end_frame;
         if self.enabled {
             if frame >= self.end_frame {
                 let length = (self.end_frame - self.start_frame) as f64;
@@ -153,7 +226,19 @@ impl Iterator for LoopRegion {
         let next_index = next_frame * ch + self.output_channel;
         let first = *self.buf.samples.get(sample_index)? as f32;
         let second = *self.buf.samples.get(next_index)? as f32;
-        let sample = (first + (second - first) * fraction).round() as i16;
+        let mut sample = (first + (second - first) * fraction).round() as i16;
+        if let Some(guide) = &mut self.round_guide {
+            if self.output_channel == 0 {
+                let speed = f32::from_bits(self.speed_control.load(Ordering::Relaxed));
+                let speed = if (0.5..=2.0).contains(&speed) {
+                    speed as f64
+                } else {
+                    1.0
+                };
+                guide.beep_sample = guide.frame(wrapped, self.enabled, self.buf.rate, speed);
+            }
+            sample = sample.saturating_add(guide.beep_sample);
+        }
         if self.output_channel == 0 {
             self.cursor.store(frame, Ordering::Relaxed);
         }
@@ -952,6 +1037,7 @@ struct Loaded {
     /// Shared with the live source so speed changes take effect immediately.
     playback_speed: Arc<AtomicU32>,
     boundary_gate: Arc<BoundaryGate>,
+    round_guide: Arc<AtomicU64>,
     pitch_lock: bool,
     /// A WSOLA worker is stretching `original_buf` at `pitch_job_speed`.
     /// Playback continues untouched on the current buffer meanwhile.
@@ -978,9 +1064,11 @@ impl Loaded {
         enabled: bool,
         cursor: Arc<AtomicUsize>,
     ) -> LoopRegion {
+        let source_ratio = self.original_buf.frames() as f64 / buf.frames().max(1) as f64;
         let mut region = LoopRegion::new(buf, from_frame, start_frame, end_frame, enabled, cursor)
             .with_speed_control(self.playback_speed.clone());
         region.boundary_gate = Some(self.boundary_gate.clone());
+        region.round_guide = Some(RoundGuide::new(self.round_guide.clone(), source_ratio));
         region
     }
 }
@@ -1094,7 +1182,7 @@ pub struct AudioLoadRequest {
     at_loop_end: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AudioLoadSource {
     File {
         path: String,
@@ -1205,6 +1293,11 @@ struct PendingPrefetch {
     epoch: u64,
 }
 
+struct ActivePrefetch {
+    work: PendingPrefetch,
+    cancelled: Arc<AtomicBool>,
+}
+
 #[derive(Clone)]
 struct DecodedCacheEntry {
     path: String,
@@ -1234,6 +1327,7 @@ pub struct Player {
     sink: Option<Sink>,
     metronome_sink: Option<Sink>,
     metronome_bpm: Option<f32>,
+    round_guide: Arc<AtomicU64>,
     output_test_sink: Option<Sink>,
     output_test_resume_playback: bool,
     output_test_resume_metronome: bool,
@@ -1272,6 +1366,7 @@ impl Player {
             sink: None,
             metronome_sink: None,
             metronome_bpm: None,
+            round_guide: Arc::new(AtomicU64::new(0)),
             output_test_sink: None,
             output_test_resume_playback: false,
             output_test_resume_metronome: false,
@@ -2199,8 +2294,7 @@ pub struct Engine {
     /// Best-effort background decodes for the next sequential and random
     /// candidates. They never replace the playing track.
     prefetch_queue: VecDeque<PendingPrefetch>,
-    prefetch_running: bool,
-    prefetch_active_path: Option<String>,
+    active_prefetch: Option<ActivePrefetch>,
     /// Bumped on unload so prefetched buffers from an old library are dropped.
     prefetch_epoch: u64,
 }
@@ -2271,6 +2365,11 @@ pub(crate) enum EngineCmd {
     },
     SetMetronome {
         enabled: bool,
+        bpm: f32,
+        reply: Reply,
+    },
+    SetRoundGuide {
+        bars: u32,
         bpm: f32,
         reply: Reply,
     },
@@ -2348,8 +2447,7 @@ impl Engine {
             decoded_cache: VecDeque::new(),
             decoded_cache_bytes: 0,
             prefetch_queue: VecDeque::new(),
-            prefetch_running: false,
-            prefetch_active_path: None,
+            active_prefetch: None,
             prefetch_epoch: 0,
         }
     }
@@ -2471,6 +2569,9 @@ impl Engine {
                     reply,
                 } => {
                     let _ = reply.send(self.cmd_set_metronome(enabled, bpm));
+                }
+                EngineCmd::SetRoundGuide { bars, bpm, reply } => {
+                    let _ = reply.send(self.cmd_set_round_guide(bars, bpm));
                 }
                 EngineCmd::SetSpeed { speed_pct, reply } => {
                     let _ = reply.send(self.ensure().and_then(|p| p.set_speed(speed_pct)));
@@ -2692,6 +2793,29 @@ impl Engine {
         Ok(self.status())
     }
 
+    fn cmd_set_round_guide(&mut self, bars: u32, bpm: f32) -> Result<PlayerStatus, String> {
+        if bars > 0
+            && (!(1..=128).contains(&bars) || !bpm.is_finite() || !(20.0..=300.0).contains(&bpm))
+        {
+            return Err("invalid round guide bars or BPM".into());
+        }
+        if let Some(player) = self.player.as_mut() {
+            if bars != 0 && player.track.is_none() {
+                return Err("no track loaded".into());
+            }
+            let generation = (player.round_guide.load(Ordering::Relaxed) as u32)
+                .wrapping_add(1 << 8)
+                & 0xffff_ff00;
+            let config = ((if bars == 0 { 0 } else { bpm.to_bits() } as u64) << 32)
+                | generation as u64
+                | bars as u64;
+            player.round_guide.store(config, Ordering::Relaxed);
+        } else if bars != 0 {
+            return Err("no track loaded".into());
+        }
+        Ok(self.status())
+    }
+
     fn cmd_unload(&mut self) -> Result<(), String> {
         self.cancel_boundary_load();
         self.generation = self.generation.wrapping_add(1);
@@ -2699,7 +2823,9 @@ impl Engine {
         self.last_load_error = None;
         self.prefetch_epoch = self.prefetch_epoch.wrapping_add(1);
         self.prefetch_queue.clear();
-        self.prefetch_active_path = None;
+        if let Some(active) = &self.active_prefetch {
+            active.cancelled.store(true, Ordering::Relaxed);
+        }
         // Virtual embedded IDs belong to a catalog, not globally to the app.
         self.decoded_cache.clear();
         self.decoded_cache_bytes = 0;
@@ -2716,6 +2842,7 @@ impl Engine {
     /// Start a background decode and return a loading status instantly.
     /// Previous audio keeps playing until a valid buffer arrives.
     fn cmd_load_request(&mut self, request: AudioLoadRequest) -> Result<PlayerStatus, String> {
+        let prepared = self.boundary_ready.take();
         self.cancel_boundary_load();
         let path = request.key().to_string();
         self.generation += 1;
@@ -2725,6 +2852,15 @@ impl Engine {
         self.pending_load = None;
         self.last_load_error = None;
         let mut identity = file_identity(request.identity_path());
+        if let Some(prepared) = prepared.filter(|ready| {
+            identity.is_some()
+                && ready.identity == identity
+                && ready.request.key() == path
+                && ready.request.source == request.source
+        }) {
+            self.complete_decoded_load(request, generation, identity, prepared.buffer);
+            return Ok(self.status());
+        }
         self.decoded_cache
             .retain(|entry| entry.path != path || Some(entry.identity.clone()) == identity);
         self.decoded_cache_bytes = self
@@ -2778,15 +2914,19 @@ impl Engine {
                 return Ok(true);
             }
         }
-        if self.prefetch_active_path.as_deref() == Some(path.as_str())
-            || self
-                .prefetch_queue
-                .iter()
-                .any(|pending| pending.request.key() == path)
+        if self.active_prefetch.as_ref().is_some_and(|active| {
+            !active.cancelled.load(Ordering::Relaxed)
+                && active.work.request.key() == path
+                && active.work.request.source == request.source
+                && active.work.identity == identity
+        }) || self
+            .prefetch_queue
+            .iter()
+            .any(|pending| pending.request.key() == path)
         {
             return Ok(true);
         }
-        if (self.prefetch_running || self.decode_running) && !self.prefetch_queue.is_empty() {
+        if !self.prefetch_queue.is_empty() {
             self.prefetch_queue.pop_front();
         }
         self.prefetch_queue.push_back(PendingPrefetch {
@@ -2801,7 +2941,7 @@ impl Engine {
     fn start_next_prefetch(&mut self) {
         // Interactive loads and the current prefetch keep the single transient
         // work slot; the queue is drained as soon as the engine is idle.
-        if self.prefetch_running || self.decode_running || self.pending_load.is_some() {
+        if self.active_prefetch.is_some() || self.decode_running || self.pending_load.is_some() {
             return;
         }
         let Some(pending) = self.prefetch_queue.pop_front() else {
@@ -2812,12 +2952,23 @@ impl Engine {
             identity,
             epoch,
         } = pending;
-        self.prefetch_running = true;
-        self.prefetch_active_path = Some(request.key().to_string());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        self.active_prefetch = Some(ActivePrefetch {
+            work: PendingPrefetch {
+                request: request.clone(),
+                identity: identity.clone(),
+                epoch,
+            },
+            cancelled,
+        });
         let tx = self.tx.clone();
         if std::thread::Builder::new()
             .name("olooper-prefetch".to_string())
             .spawn(move || {
+                crate::cancellation::PREFETCH_CANCELLED.with(|flag| {
+                    *flag.borrow_mut() = Some(worker_cancelled);
+                });
                 let result = request.decode();
                 let _ = tx.send(EngineCmd::PrefetchReady {
                     epoch,
@@ -2828,8 +2979,7 @@ impl Engine {
             })
             .is_err()
         {
-            self.prefetch_running = false;
-            self.prefetch_active_path = None;
+            self.active_prefetch = None;
         }
     }
 
@@ -2840,9 +2990,33 @@ impl Engine {
         identity: Option<FileIdentity>,
         result: Result<LoopBuffer, String>,
     ) {
-        self.prefetch_running = false;
-        self.prefetch_active_path = None;
-        if epoch == self.prefetch_epoch {
+        let cancelled = self
+            .active_prefetch
+            .take()
+            .is_some_and(|active| active.cancelled.load(Ordering::Relaxed));
+        if epoch == self.prefetch_epoch && !cancelled {
+            if let Some(pending) = self
+                .pending_load
+                .as_ref()
+                .filter(|pending| {
+                    !self.decode_running
+                        && identity.is_some()
+                        && pending.identity == identity
+                        && pending.path == request.key()
+                        && pending.request.source == request.source
+                })
+                .cloned()
+            {
+                self.cmd_load_ready(
+                    pending.generation,
+                    pending.path,
+                    pending.request,
+                    identity,
+                    result,
+                );
+                self.start_next_prefetch();
+                return;
+            }
             if let (Ok(buffer), Some(identity)) = (result, identity) {
                 if file_identity(request.identity_path()).as_ref() == Some(&identity) {
                     self.cache_decoded(request.key().to_string(), identity, Arc::new(buffer));
@@ -2856,6 +3030,20 @@ impl Engine {
         let Some(pending) = self.pending_load.clone() else {
             return;
         };
+        if let Some(active) = &self.active_prefetch {
+            if !active.cancelled.load(Ordering::Relaxed)
+                && active.work.epoch == self.prefetch_epoch
+                && pending.identity.is_some()
+                && pending.identity == active.work.identity
+                && pending.path == active.work.request.key()
+                && pending.request.source == active.work.request.source
+            {
+                return;
+            }
+            active.cancelled.store(true, Ordering::Relaxed);
+        }
+        self.prefetch_queue
+            .retain(|queued| queued.request.key() != pending.path);
         self.decode_running = true;
         let tx = self.tx.clone();
         if std::thread::Builder::new()
@@ -3023,6 +3211,7 @@ impl Engine {
         let applied: Result<(String, u64, Arc<LoopBuffer>), String> = (|| {
             let p = self.ensure()?;
             p.sink = None; // hard stop of previous audio
+            p.round_guide.store(0, Ordering::Relaxed);
             let original_buf = buf.clone();
             let total = buf.frames();
             let (start_frame, end_frame, enabled) = practice
@@ -3047,6 +3236,7 @@ impl Engine {
                 speed: 1.0,
                 playback_speed: Arc::new(AtomicU32::new(1.0f32.to_bits())),
                 boundary_gate,
+                round_guide: p.round_guide.clone(),
                 pitch_lock: false,
                 pitch_pending: false,
                 pitch_job: 0,
@@ -3332,6 +3522,10 @@ impl EngineClient {
             bpm,
             reply,
         })
+    }
+
+    pub fn set_round_guide(&self, bars: u32, bpm: f32) -> Result<PlayerStatus, String> {
+        self.call(|reply| EngineCmd::SetRoundGuide { bars, bpm, reply })
     }
 
     pub fn set_speed(&self, speed_pct: f32) -> Result<PlayerStatus, String> {

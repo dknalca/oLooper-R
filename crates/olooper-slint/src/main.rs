@@ -164,7 +164,7 @@ fn audio_capabilities(
 }
 
 fn show_output_selection(
-    window: &AudioWindow,
+    window: &PreferencesWindow,
     devices: &[player::AudioOutputDevice],
     selection: &player::OutputSelection,
 ) {
@@ -174,12 +174,12 @@ fn show_output_selection(
         .and_then(|name| devices.iter().position(|device| &device.name == name))
         .map_or(0, |i| i + 1);
     if selection.device_name.is_some() && index == 0 {
-        window.set_message(
+        window.set_audio_message(
             "La salida guardada no está disponible; se muestra la predeterminada.".into(),
         );
     }
     window.set_device_index(index as i32);
-    window.invoke_device_changed(index as i32);
+    window.invoke_audio_device_changed(index as i32);
     let (pairs, mut rates, mut buffers) = audio_capabilities(devices, index as i32);
     for (items, value) in [
         (&mut rates, selection.sample_rate),
@@ -279,8 +279,8 @@ fn random_timing(
 enum Command {
     Open(PathBuf),
     Create(PathBuf),
-    Import(Vec<PathBuf>),
     ImportConfigured(Vec<PathBuf>, bool, bool),
+    ImportDropped(PathBuf, Vec<PathBuf>),
     ImportFolder(PathBuf, bool, bool),
     ImportTablist(String),
     ImportRandomTablist,
@@ -301,6 +301,7 @@ enum Command {
     Playlist(Option<usize>),
     Favorites,
     ToggleFavorite(i64),
+    ToggleCurrentFavorite,
     MovePlaylistTrack(i64, i32),
     Looper(String),
     DeleteTrack(i64, bool),
@@ -325,12 +326,15 @@ enum Command {
     LoopEnd,
     RandomNow,
     ConfigureRandom(Option<u64>),
+    ConfigureRounds(u32),
+    ToggleRounds(u32),
     SetOutput(player::OutputSelection),
     TestOutput(player::OutputSelection),
 }
 
 enum Update {
-    Library(String, Vec<TrackRow>),
+    Library(PathBuf, Vec<TrackRow>),
+    LibraryOpening(bool),
     Tracks(Vec<TrackRow>),
     TrackChanged(usize, TrackRow),
     Playlists(Vec<String>),
@@ -340,9 +344,15 @@ enum Update {
     OutputApplied(player::OutputSelection),
     AudioMessage(String),
     MidiInputs(Vec<olooper_core::midi::MidiInputInfo>),
-    MidiOutputs(Vec<olooper_core::midi::MidiOutputInfo>),
-    MidiBindings(Vec<[String; 2]>),
+    MidiOutputs(
+        Vec<olooper_core::midi::MidiOutputInfo>,
+        Option<String>,
+        bool,
+    ),
+    MidiBindings(Vec<[(String, bool); 2]>),
     MidiActivity(usize),
+    MidiReceived(String),
+    MidiInputActivity,
     MidiConnected(String),
     MidiLearning(Option<(usize, usize)>),
     MidiNavigation(i32),
@@ -374,6 +384,7 @@ enum Update {
     BpmBatchStarted(usize),
     BpmBatchProgress(BpmProgress, Vec<bpm_batch::MissingFile>),
     RandomStatus(bool, String),
+    RoundGuide(u32),
     Error(String),
 }
 
@@ -707,6 +718,63 @@ fn update_visible_track(tx: &mpsc::Sender<Update>, visible: &[usize], index: usi
     }
 }
 
+fn midi_output_choices(
+    outputs: Vec<olooper_core::midi::MidiOutputInfo>,
+    selected: Option<&str>,
+) -> (Vec<String>, Vec<SharedString>, i32) {
+    let mut ids = Vec::new();
+    let mut labels = vec![SharedString::from("Sin salida")];
+    for output in outputs {
+        ids.push(output.id);
+        labels.push(output.name.into());
+    }
+    let index = selected
+        .map(|id| {
+            if let Some(position) = ids.iter().position(|candidate| candidate == id) {
+                position + 1
+            } else {
+                ids.push(id.to_string());
+                labels.push(format!("{id} (no disponible)").into());
+                ids.len()
+            }
+        })
+        .unwrap_or(0);
+    (ids, labels, index as i32)
+}
+
+fn choose_random<'a>(
+    tracks: &'a [Track],
+    visible: &[usize],
+    selected_id: Option<i64>,
+    played: &HashSet<i64>,
+    rng: &mut impl rand::Rng,
+) -> Option<(&'a Track, bool)> {
+    let candidates = || {
+        visible
+            .iter()
+            .filter_map(|&index| tracks.get(index))
+            .filter(|track| track.exists && Some(track.id) != selected_id)
+    };
+    let count = candidates()
+        .filter(|track| !played.contains(&track.id))
+        .count();
+    if count == 0 {
+        let available = candidates().count();
+        if available == 0 {
+            return None;
+        }
+        return candidates()
+            .nth(rng.random_range(0..available))
+            .map(|track| (track, true));
+    }
+    // Sample uniformly without allocating a temporary vector. The successful
+    // load, rather than a speculative/preloaded selection, records history.
+    candidates()
+        .filter(|track| !played.contains(&track.id))
+        .nth(rng.random_range(0..count))
+        .map(|track| (track, false))
+}
+
 fn random_candidate<'a>(
     tracks: &'a [Track],
     visible: &[usize],
@@ -714,31 +782,40 @@ fn random_candidate<'a>(
     played: &mut HashSet<i64>,
     rng: &mut impl rand::Rng,
 ) -> Option<&'a Track> {
-    let candidates = || {
-        visible
-            .iter()
-            .filter_map(|&index| tracks.get(index))
-            .filter(|track| track.exists && Some(track.id) != selected_id)
-    };
-    let available = candidates().count();
-    if available == 0 {
-        return None;
-    }
-    let mut count = candidates()
-        .filter(|track| !played.contains(&track.id))
-        .count();
-    if count == 0 {
+    let (track, reset_cycle) = choose_random(tracks, visible, selected_id, played, rng)?;
+    if reset_cycle {
         played.clear();
-        if let Some(id) = selected_id {
-            played.insert(id);
-        }
-        count = available;
+        played.extend(selected_id);
     }
-    // Sample uniformly without allocating a temporary vector. The successful
-    // load, rather than a speculative/preloaded selection, records history.
-    candidates()
-        .filter(|track| !played.contains(&track.id))
-        .nth(rng.random_range(0..count))
+    Some(track)
+}
+
+#[derive(Default)]
+struct LookAhead {
+    // Outer None means the visible scope or current track changed.
+    random: Option<Option<(i64, bool)>>,
+}
+
+impl LookAhead {
+    fn take_random<'a>(
+        &mut self,
+        tracks: &'a [Track],
+        filter: &CatalogFilter,
+        visible: &[usize],
+        selected: Option<i64>,
+        played: &mut HashSet<i64>,
+    ) -> Option<&'a Track> {
+        if let Some((id, reset_cycle)) = self.random.take().flatten() {
+            if let Some(track) = filter.track(tracks, id) {
+                if reset_cycle {
+                    played.clear();
+                    played.extend(selected);
+                }
+                return Some(track);
+            }
+        }
+        random_candidate(tracks, visible, selected, played, &mut rand::rng())
+    }
 }
 
 fn waveform_pixels(peaks: &[f32]) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
@@ -876,6 +953,17 @@ struct BpmBatchSnapshot {
     missing: Vec<bpm_batch::MissingFile>,
 }
 
+fn startup_library(remembered: Option<PathBuf>, portable: Option<PathBuf>) -> Option<PathBuf> {
+    remembered
+        .into_iter()
+        .chain(portable)
+        .find(|path| path.join("olooper.db").is_file())
+}
+
+fn can_import(app: &AppWindow) -> bool {
+    app.get_library_open() && !app.get_library_opening() && !app.get_importing()
+}
+
 fn prepare_library(path: PathBuf, create: bool) -> Result<PreparedLibrary, String> {
     if create {
         if std::fs::read_dir(&path)
@@ -896,7 +984,11 @@ fn prepare_library(path: PathBuf, create: bool) -> Result<PreparedLibrary, Strin
             "La biblioteca del USB no está marcada como portable; no se ha modificado.".into(),
         );
     }
-    let library = Library::open(&path)?;
+    let library = if create {
+        Library::open(&path)?
+    } else {
+        Library::open_existing(&path)?
+    };
     if create && (portable || settings::single_file_mode()) {
         library.enable_portable()?;
     }
@@ -1001,9 +1093,12 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
     let mut query = String::new();
     let mut selected_id: Option<i64> = None;
     let mut random_played = HashSet::new();
+    let mut lookahead = LookAhead::default();
     let mut playlists: Vec<Playlist> = Vec::new();
     let mut collection = Collection::All;
     let mut random_interval: Option<Duration> = None;
+    let mut round_bars = 0u32;
+    let mut last_round_bars = None;
     let mut random_remaining = Duration::ZERO;
     let mut random_last_tick = Instant::now();
     let mut pending: Option<TrackLoad> = None;
@@ -1021,13 +1116,16 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                     playlists = prepared.playlists;
                     collection = Collection::All;
                     visible = filter.matching_indices(&tracks, &query, &collection, &playlists);
+                    lookahead.random = None;
                     selected_id = None;
+                    round_bars = 0;
+                    let _ = tx.send(Update::RoundGuide(0));
                     random_played.clear();
                     waveform_cache = prepared.waveform_cache;
-                    let label = prepared.library.root.display().to_string();
+                    let root = prepared.library.root.clone();
                     library = Some(prepared.library);
                     let _ = tx.send(Update::TablistSources(tablist_sources(&tracks)));
-                    let _ = tx.send(Update::Library(label, visible_labels(&tracks, &visible)));
+                    let _ = tx.send(Update::Library(root, visible_labels(&tracks, &visible)));
                     refresh_loopers(
                         &tracks,
                         &library.as_ref().unwrap().root,
@@ -1043,6 +1141,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                     let _ = tx.send(Update::Error(error));
                 }
             }
+            let _ = tx.send(Update::LibraryOpening(false));
         }
         if let Ok(result) = import_results.try_recv() {
             importing = false;
@@ -1054,6 +1153,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                 filter = refreshed_filter;
                 let _ = tx.send(Update::TablistSources(tablist_sources(&tracks)));
                 visible = filter.matching_indices(&tracks, &query, &collection, &playlists);
+                lookahead.random = None;
                 let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
                 if let Some(library) = &library {
                     refresh_loopers(&tracks, &library.root, &tx, &cover_tx, &cover_generation);
@@ -1072,6 +1172,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                 tracks = refreshed;
                 filter = refreshed_filter;
                 visible = filter.matching_indices(&tracks, &query, &collection, &playlists);
+                lookahead.random = None;
                 let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
             });
             favorites_during_import.clear();
@@ -1083,11 +1184,20 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                 importing = false;
                 active_bpm = None;
                 if let Some(snapshot) = snapshot {
+                    if round_bars != 0 {
+                        let _ = engine.set_round_guide(0, 0.0);
+                        round_bars = 0;
+                        let _ = tx.send(Update::RoundGuide(0));
+                        let _ = tx.send(Update::Message(
+                            "Guía de rondas desactivada tras el reanálisis de BPM.".into(),
+                        ));
+                    }
                     tracks = snapshot.tracks;
                     filter = snapshot.filter;
                     missing = snapshot.missing;
                     reconcile_favorites(&mut tracks, &filter, &favorites_during_import);
                     visible = filter.matching_indices(&tracks, &query, &collection, &playlists);
+                    lookahead.random = None;
                     let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
                     if let Some(track) = selected_id.and_then(|id| filter.track(&tracks, id)) {
                         let _ = tx.send(Update::ActiveBpm(track.id, track.bpm));
@@ -1133,6 +1243,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                                 return Err("Ya se está abriendo una biblioteca".into());
                             }
                             opening = true;
+                            let _ = tx.send(Update::LibraryOpening(true));
                             let _ = tx.send(Update::Message("Abriendo biblioteca…".into()));
                             let ready = library_ready.clone();
                             std::thread::spawn(move || {
@@ -1144,8 +1255,8 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                                 let _ = ready.send(result);
                             });
                         }
-                        Command::Import(_)
-                        | Command::ImportConfigured(..)
+                        Command::ImportConfigured(..)
+                        | Command::ImportDropped(..)
                         | Command::ImportFolder(..)
                         | Command::ImportTablist(_)
                         | Command::ImportRandomTablist => {
@@ -1160,6 +1271,12 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                                 .ok_or("Selecciona primero una biblioteca")?
                                 .root
                                 .clone();
+                            if matches!(&command, Command::ImportDropped(expected, _) if expected != &root)
+                            {
+                                return Err(
+                                    "La biblioteca cambió; vuelve a arrastrar los archivos.".into(),
+                                );
+                            }
                             importing = true;
                             favorites_during_import.clear();
                             let sequence = IMPORT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -1178,7 +1295,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                                     &batch_id,
                                     || {
                                         let (paths, extract_audio, copy_source) = match command {
-                                            Command::Import(paths) => (paths, false, false),
+                                            Command::ImportDropped(_, paths) => (paths, false, false),
                                             Command::ImportConfigured(paths, extract, copy) => {
                                                 (paths, extract, copy)
                                             }
@@ -1632,6 +1749,14 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             }
                             let index = filter.index_of(id).ok_or("Pista no encontrada")?;
                             tracks[index] = library.update_bpm(id, bpm, None, true)?;
+                            if selected_id == Some(id) && round_bars != 0 {
+                                engine.set_round_guide(0, 0.0)?;
+                                round_bars = 0;
+                                let _ = tx.send(Update::RoundGuide(0));
+                                let _ = tx.send(Update::Message(
+                                    "Guía de rondas desactivada al cambiar el BPM.".into(),
+                                ));
+                            }
                             update_visible_track(&tx, &visible, index, &tracks[index]);
                             let _ = tx.send(Update::BpmSaved(root, id, bpm));
                         }
@@ -1717,12 +1842,22 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             query = text;
                             visible =
                                 filter.matching_indices(&tracks, &query, &collection, &playlists);
+                            lookahead.random = None;
                             let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
                         }
-                        Command::ToggleFavorite(id) => {
+                        Command::ToggleFavorite(_) | Command::ToggleCurrentFavorite => {
+                            let id = match command {
+                                Command::ToggleFavorite(id) => id,
+                                _ => selected_id.ok_or("No hay una pista cargada")?,
+                            };
                             let library = library.as_ref().ok_or("Biblioteca no seleccionada")?;
                             let index = filter.index_of(id).ok_or("Pista no encontrada")?;
                             let track = &mut tracks[index];
+                            if matches!(command, Command::ToggleCurrentFavorite)
+                                && engine.status()?.path.as_deref() != Some(&track.playback_path)
+                            {
+                                return Err("Espera a que termine el cambio de pista".into());
+                            }
                             *track = library.set_favorite(id, !track.favorite)?;
                             if importing {
                                 favorites_during_import.insert(id, track.favorite);
@@ -1730,6 +1865,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             let search_terms_changed = filter.refresh_terms(index, track);
                             // A favorite toggle can also add or remove a row in this view.
                             if matches!(collection, Collection::Favorites) || search_terms_changed {
+                                lookahead.random = None;
                                 visible = filter.matching_indices(
                                     &tracks,
                                     &query,
@@ -1781,6 +1917,11 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             engine.unload()?;
                             pending = None;
                             selected_id = None;
+                            lookahead.random = None;
+                            if round_bars != 0 {
+                                round_bars = 0;
+                                let _ = tx.send(Update::RoundGuide(0));
+                            }
                             let result = match command {
                                 Command::DeleteTrack(id, files) => {
                                     library.remove_track_with_files(id, files).map(|_| ())
@@ -1824,7 +1965,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             visible =
                                 filter.matching_indices(&tracks, &query, &collection, &playlists);
                             let _ = tx.send(Update::Library(
-                                library.root.display().to_string(),
+                                library.root.clone(),
                                 visible_labels(&tracks, &visible),
                             ));
                             let _ = tx.send(Update::TablistSources(tablist_sources(&tracks)));
@@ -1852,6 +1993,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             collection = Collection::All;
                             visible =
                                 filter.matching_indices(&tracks, &query, &collection, &playlists);
+                            lookahead.random = None;
                             let _ = tx.send(Update::Playlists(
                                 playlists.iter().map(|p| p.name.clone()).collect(),
                             ));
@@ -1887,6 +2029,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             playlists = library.as_ref().unwrap().list_playlists()?;
                             visible =
                                 filter.matching_indices(&tracks, &query, &collection, &playlists);
+                            lookahead.random = None;
                             let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
                         }
                         Command::Playlist(_) | Command::Favorites | Command::Looper(_) => {
@@ -1904,6 +2047,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             };
                             visible =
                                 filter.matching_indices(&tracks, &query, &collection, &playlists);
+                            lookahead.random = None;
                             let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
                         }
                         Command::CreatePlaylist(name) => {
@@ -1928,6 +2072,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             playlists = library.list_playlists()?;
                             visible =
                                 filter.matching_indices(&tracks, &query, &collection, &playlists);
+                            lookahead.random = None;
                             let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
                             let _ = tx.send(Update::Message(if added {
                                 format!("Pista añadida a «{name}».")
@@ -1936,7 +2081,6 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             }));
                         }
                         Command::Navigate(direction) => {
-                            engine.cancel_boundary_load()?;
                             if visible.is_empty() {
                                 return Err("No hay pistas visibles".into());
                             }
@@ -2031,6 +2175,15 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                         Command::ToggleLoop => {
                             let status = engine.status()?;
                             let status = engine.set_loop_enabled(!status.loop_enabled)?;
+                            if !status.loop_enabled && round_bars != 0 {
+                                engine.set_round_guide(0, 0.0)?;
+                                round_bars = 0;
+                                let _ = tx.send(Update::RoundGuide(0));
+                                let _ = tx.send(Update::Message(
+                                    "Guía de rondas desactivada porque el bucle está apagado."
+                                        .into(),
+                                ));
+                            }
                             library
                                 .as_ref()
                                 .ok_or("Biblioteca no seleccionada")?
@@ -2039,6 +2192,48 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                         Command::TogglePitchLock => {
                             let status = engine.status()?;
                             engine.set_pitch_lock(!status.pitch_lock)?;
+                        }
+                        Command::ConfigureRounds(bars) | Command::ToggleRounds(bars) => {
+                            let bars = if matches!(command, Command::ToggleRounds(_)) {
+                                if round_bars > 0 {
+                                    0
+                                } else {
+                                    last_round_bars.unwrap_or(bars)
+                                }
+                            } else {
+                                bars
+                            };
+                            let bpm = if bars == 0 {
+                                0.0
+                            } else {
+                                let id = selected_id.ok_or("Selecciona primero una pista")?;
+                                let track =
+                                    filter.track(&tracks, id).ok_or("Pista no encontrada")?;
+                                let status = engine.status()?;
+                                if status.path.as_deref() != Some(track.playback_path.as_str()) {
+                                    return Err("Espera a que se cargue la pista".into());
+                                }
+                                if !status.loop_enabled {
+                                    return Err(
+                                        "Activa el bucle antes de usar la guía de rondas".into()
+                                    );
+                                }
+                                track
+                                    .bpm
+                                    .ok_or("La pista necesita un BPM para la guía de rondas")?
+                                    as f32
+                            };
+                            engine.set_round_guide(bars, bpm)?;
+                            round_bars = bars;
+                            if bars > 0 {
+                                last_round_bars = Some(bars);
+                            }
+                            let _ = tx.send(Update::Message(if bars == 0 {
+                                "Guía de rondas desactivada.".into()
+                            } else {
+                                format!("Guía de {bars} compases: comenzará al repetirse el bucle.")
+                            }));
+                            let _ = tx.send(Update::RoundGuide(bars));
                         }
                         Command::LoopStart => {
                             let s = engine.status()?;
@@ -2057,15 +2252,22 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                                 .persist_practice(&status)?;
                         }
                         Command::RandomNow => {
-                            engine.cancel_boundary_load()?;
-                            let track = random_candidate(
-                                &tracks,
-                                &visible,
-                                selected_id,
-                                &mut random_played,
-                                &mut rand::rng(),
-                            )
-                            .ok_or("Random necesita otra pista disponible en la vista actual")?;
+                            let track = pending
+                                .as_ref()
+                                .filter(|load| load.boundary)
+                                .and_then(|load| filter.track(&tracks, load.track.id))
+                                .or_else(|| {
+                                    lookahead.take_random(
+                                        &tracks,
+                                        &filter,
+                                        &visible,
+                                        selected_id,
+                                        &mut random_played,
+                                    )
+                                })
+                                .ok_or(
+                                    "Random necesita otra pista disponible en la vista actual",
+                                )?;
                             let was_playing = engine.status()?.playing;
                             pending = Some(load_track(
                                 library.as_ref().ok_or("Biblioteca no seleccionada")?,
@@ -2153,10 +2355,18 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                     && status.path.as_deref() == Some(load.track.playback_path.as_str())
                 {
                     let load = pending.take().unwrap();
+                    if round_bars != 0 {
+                        round_bars = 0;
+                        let _ = tx.send(Update::RoundGuide(0));
+                        let _ = tx.send(Update::Message(
+                            "Guía de rondas desactivada al cambiar de pista.".into(),
+                        ));
+                    }
                     if let Some(library) = &library {
                         if ensure_playback_source(library, &load.track, &tx).is_err() {
                             let _ = engine.unload();
                             selected_id = None;
+                            lookahead.random = None;
                             continue;
                         }
                     }
@@ -2164,7 +2374,16 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                         random_remaining = interval;
                         elapsed = Duration::ZERO;
                     }
+                    if load.autoplay && !status.playing {
+                        match engine.play() {
+                            Ok(playing) => status = playing,
+                            Err(error) => {
+                                let _ = tx.send(Update::Error(error));
+                            }
+                        }
+                    }
                     selected_id = Some(load.track.id);
+                    lookahead.random = None;
                     random_played.insert(load.track.id);
                     let _ = tx.send(Update::Loaded(
                         load.track.id,
@@ -2211,14 +2430,6 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             track: load.track,
                         });
                     }
-                    if load.autoplay && !status.playing {
-                        match engine.play() {
-                            Ok(playing) => status = playing,
-                            Err(error) => {
-                                let _ = tx.send(Update::Error(error));
-                            }
-                        }
-                    }
                 } else if !status.loading
                     && (status.load_error.is_some()
                         || load.boundary && !status.playing && !status.boundary_pending)
@@ -2238,12 +2449,12 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
             }
             if let Some(interval) = random_interval {
                 if pending.is_none() && random_timing(&status, random_remaining, false).1 {
-                    if let Some(track) = random_candidate(
+                    if let Some(track) = lookahead.take_random(
                         &tracks,
+                        &filter,
                         &visible,
                         selected_id,
                         &mut random_played,
-                        &mut rand::rng(),
                     ) {
                         if let Some(lib) = &library {
                             match load_track(lib, &engine, track, false, true, &tx) {
@@ -2264,6 +2475,35 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                     }
                     if pending.is_none() {
                         random_remaining = interval;
+                    }
+                }
+            }
+            if lookahead.random.is_none()
+                && pending.is_none()
+                && status.loaded
+                && !opening
+                && !importing
+            {
+                if let Some(lib) = &library {
+                    let random = choose_random(
+                        &tracks,
+                        &visible,
+                        selected_id,
+                        &random_played,
+                        &mut rand::rng(),
+                    );
+                    lookahead.random = Some(random.map(|(track, reset)| (track.id, reset)));
+                    let current = visible
+                        .iter()
+                        .position(|&i| Some(tracks[i].id) == selected_id);
+                    let next = (!visible.is_empty())
+                        .then(|| &tracks[visible[adjacent_track_index(current, visible.len(), 1)]]);
+                    for track in next.into_iter().chain(random.map(|(track, _)| track)) {
+                        if track.exists && Some(track.id) != selected_id {
+                            if let Ok(request) = lib.playback_request(track.id) {
+                                let _ = engine.prefetch(request);
+                            }
+                        }
                     }
                 }
             }
@@ -2424,10 +2664,10 @@ fn main() -> Result<(), slint::PlatformError> {
             app.invoke_focus_shortcuts();
         }
     });
-    let audio_window = AudioWindow::new()?;
-    let midi_window = MidiWindow::new()?;
-    let shortcuts_window = ShortcutsWindow::new()?;
     let preferences_window = PreferencesWindow::new()?;
+    let audio_window = preferences_window.as_weak().upgrade().unwrap();
+    let midi_window = preferences_window.as_weak().upgrade().unwrap();
+    let shortcuts_window = preferences_window.as_weak().upgrade().unwrap();
     let bpm_window = BpmWindow::new()?;
     let import_window = ImportWindow::new()?;
     let missing_window = MissingAudioWindow::new()?;
@@ -2439,9 +2679,6 @@ fn main() -> Result<(), slint::PlatformError> {
     import_window.set_entries(ModelRc::from(import_log.clone()));
     import_window.set_status("Sin importaciones en esta sesión".into());
     for window in [
-        audio_window.window(),
-        midi_window.window(),
-        shortcuts_window.window(),
         preferences_window.window(),
         bpm_window.window(),
         batch_window.window(),
@@ -2511,6 +2748,16 @@ fn main() -> Result<(), slint::PlatformError> {
             picker = picker.add_filter("Formato original", &[extension]);
         }
         if let Some(path) = picker.pick_file() {
+            if !file.source
+                && rfd::MessageDialog::new()
+                    .set_title("Confirmar archivo de reemplazo")
+                    .set_description("Comprueba que el archivo seleccionado corresponde a esta pista. Su duración y formato no demuestran que sea el audio original; si eliges otro, se asociará a sus BPM, CUE y listas existentes. ¿Quieres continuar?")
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    != rfd::MessageDialogResult::Yes
+            {
+                return;
+            }
             if send
                 .send(Command::RestoreMissing(
                     root,
@@ -2606,8 +2853,7 @@ fn main() -> Result<(), slint::PlatformError> {
             .iter()
             .map(|name| MidiRow {
                 name: (*name).into(),
-                first: "".into(),
-                second: "".into(),
+                ..Default::default()
             })
             .collect::<Vec<_>>(),
     )));
@@ -2615,6 +2861,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let main = app.as_weak();
     app.on_show_audio(move || {
         if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
+            window.set_tab(1);
             show_settings(&app, &window);
             app.invoke_refresh_outputs();
         }
@@ -2623,6 +2870,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let main = app.as_weak();
     app.on_show_midi(move || {
         if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
+            window.set_tab(2);
             show_settings(&app, &window);
             app.invoke_refresh_midi();
         }
@@ -2631,47 +2879,48 @@ fn main() -> Result<(), slint::PlatformError> {
     let main = app.as_weak();
     app.on_show_shortcuts(move || {
         if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
+            window.set_tab(3);
             show_settings(&app, &window);
         }
     });
     let main = app.as_weak();
-    audio_window.on_refresh(move || {
+    audio_window.on_audio_refresh(move || {
         if let Some(app) = main.upgrade() {
             app.invoke_refresh_outputs();
         }
     });
     let main = app.as_weak();
-    audio_window.on_apply(move |index, channel, rate, buffer| {
+    audio_window.on_audio_apply(move |index, channel, rate, buffer| {
         if let Some(app) = main.upgrade() {
             app.invoke_apply_output(index, channel, rate, buffer);
         }
     });
     let main = app.as_weak();
-    audio_window.on_test(move |index, channel, rate, buffer| {
+    audio_window.on_audio_test(move |index, channel, rate, buffer| {
         if let Some(app) = main.upgrade() {
             app.invoke_test_output(index, channel, rate, buffer);
         }
     });
     let main = app.as_weak();
-    midi_window.on_refresh(move || {
+    midi_window.on_midi_refresh(move || {
         if let Some(app) = main.upgrade() {
             app.invoke_refresh_midi();
         }
     });
     let main = app.as_weak();
-    midi_window.on_connect(move |index| {
+    midi_window.on_midi_connect(move |index| {
         if let Some(app) = main.upgrade() {
             app.invoke_connect_midi(index);
         }
     });
     let main = app.as_weak();
-    midi_window.on_disconnect(move || {
+    midi_window.on_midi_disconnect(move || {
         if let Some(app) = main.upgrade() {
             app.invoke_disconnect_midi();
         }
     });
     let main = app.as_weak();
-    midi_window.on_learn(move |index, slot| {
+    midi_window.on_midi_learn(move |index, slot| {
         if let Some(app) = main.upgrade() {
             app.invoke_learn_midi(index, slot);
         }
@@ -2705,6 +2954,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let main = app.as_weak();
     app.on_show_preferences(move || {
         if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
+            window.set_tab(0);
             window.set_idle_seconds(app.get_cover_idle_seconds().to_string().into());
             let height = app.get_waveform_height();
             window.set_waveform_hidden(height == 0);
@@ -2774,7 +3024,9 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         },
     );
-    let dropped_paths = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
+    let active_library = Rc::new(RefCell::new(None::<PathBuf>));
+    let drop_library = active_library.clone();
+    let dropped_paths = Rc::new(RefCell::new(None::<(PathBuf, Vec<PathBuf>)>));
     let drop_commands = commands.clone();
     let focused = Rc::new(Cell::new(true));
     let swallow_mouse_release = Rc::new(Cell::new(false));
@@ -2787,10 +3039,14 @@ fn main() -> Result<(), slint::PlatformError> {
     app.window().on_winit_window_event(move |window, event| {
         let Some(app) = weak_event.upgrade() else { return WinitWindowEventResult::Propagate };
         if let WindowEvent::DroppedFile(path) = event {
-            if !app.get_library_open() {
-                app.set_message("Abre una biblioteca antes de importar.".into());
+            if app.get_library_opening() {
+                app.set_message("Espera a que se abra la biblioteca.".into());
                 return WinitWindowEventResult::PreventDefault;
             }
+            let Some(root) = drop_library.borrow().clone() else {
+                app.set_message("Crea o selecciona una biblioteca antes de arrastrar loopers.".into());
+                return WinitWindowEventResult::PreventDefault;
+            };
             if app.get_importing() {
                 app.set_message("Espera a que termine la importación actual.".into());
                 return WinitWindowEventResult::PreventDefault;
@@ -2799,28 +3055,31 @@ fn main() -> Result<(), slint::PlatformError> {
                 app.set_message("Arrastra archivos SWF o EXE para importarlos.".into());
                 return WinitWindowEventResult::PreventDefault;
             }
-            let first = dropped_paths.borrow().is_empty();
-            if dropped_paths.borrow().len() >= 1024 {
+            let mut batch = dropped_paths.borrow_mut();
+            let first = batch.is_none();
+            let (expected, paths) = batch.get_or_insert_with(|| (root.clone(), Vec::new()));
+            if expected != &root {
+                app.set_message("La biblioteca cambió; vuelve a arrastrar los archivos.".into());
+                return WinitWindowEventResult::PreventDefault;
+            }
+            if paths.len() >= 1024 {
                 app.set_message("Demasiados archivos en una sola importación.".into());
                 return WinitWindowEventResult::PreventDefault;
             }
-            dropped_paths.borrow_mut().push(path.clone());
+            paths.push(path.clone());
             if first {
                 let pending = dropped_paths.clone();
                 let sender = drop_commands.clone();
                 let weak = app.as_weak();
-                let library = app.get_library_label();
+                let active = drop_library.clone();
                 slint::Timer::single_shot(Duration::from_millis(100), move || {
-                    let paths = std::mem::take(&mut *pending.borrow_mut());
+                    let Some((root, paths)) = pending.borrow_mut().take() else { return };
                     let Some(app) = weak.upgrade() else { return };
-                    if !app.get_library_open() || app.get_importing() || app.get_library_label() != library {
+                    if app.get_library_opening() || app.get_importing() || active.borrow().as_ref() != Some(&root) {
                         app.set_message("No se pudo iniciar la importación arrastrada.".into());
                         return;
                     }
-                    app.set_importing(true);
-                    app.set_message("Importando loopers sin extraer ni copiar las fuentes…".into());
-                    if sender.send(Command::ImportConfigured(paths, false, false)).is_err() {
-                        app.set_importing(false);
+                    if sender.send(Command::ImportDropped(root, paths)).is_err() {
                         app.set_message("No se pudo iniciar la importación.".into());
                     }
                 });
@@ -2990,7 +3249,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let midi_updates = tx.clone();
     let (midi_commands, midi_rx) = mpsc::channel();
     let midi_send = midi_commands.clone();
-    midi_window.on_cancel_learn(move || {
+    midi_window.on_midi_cancel_learn(move || {
         let _ = midi_send.send(midi::MidiCommand::CancelLearn);
     });
     let midi_send = midi_commands.clone();
@@ -2999,7 +3258,7 @@ fn main() -> Result<(), slint::PlatformError> {
         slint::CloseRequestResponse::HideWindow
     });
     let midi_send = midi_commands.clone();
-    midi_window.on_import_map(move || {
+    midi_window.on_midi_import_map(move || {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Mapa MIDI", &["json"])
             .pick_file()
@@ -3008,7 +3267,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     let midi_send = midi_commands.clone();
-    midi_window.on_export_map(move || {
+    midi_window.on_midi_export_map(move || {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Mapa MIDI", &["json"])
             .set_file_name("olooper-midi-map.json")
@@ -3018,34 +3277,55 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     let midi_send = midi_commands.clone();
-    midi_window.on_clear(move |index, slot| {
+    midi_window.on_midi_clear(move |index, slot| {
         if let Ok(index) = usize::try_from(index) {
             if let Ok(slot) = usize::try_from(slot) {
                 let _ = midi_send.send(midi::MidiCommand::Clear(index, slot));
             }
         }
     });
+    let midi_send = midi_commands.clone();
+    midi_window.on_midi_toggle_encoder_reverse(move |slot| {
+        if let Ok(slot) = usize::try_from(slot) {
+            let _ = midi_send.send(midi::MidiCommand::ToggleEncoderReverse(slot));
+        }
+    });
+    let main = app.as_weak();
+    let midi_send = midi_commands.clone();
+    preferences_window.on_tab_changed(move |tab| {
+        if tab != 2 {
+            let _ = midi_send.send(midi::MidiCommand::CancelLearn);
+        }
+        if let Some(app) = main.upgrade() {
+            match tab {
+                0 => app.invoke_show_preferences(),
+                1 => app.invoke_refresh_outputs(),
+                2 => app.invoke_refresh_midi(),
+                _ => {}
+            }
+        }
+    });
     let midi_transport = commands.clone();
     std::thread::spawn(move || midi::worker(midi_rx, midi_transport, midi_updates));
+    let _ = midi_commands.send(midi::MidiCommand::Refresh);
     std::thread::spawn(move || worker(rx, tx));
-    if let Some(path) = settings::portable_library() {
-        let result = if path.join("olooper.db").is_file() {
-            commands.send(Command::Open(path))
-        } else if !path.exists() {
-            match std::fs::create_dir(&path) {
-                Ok(()) => commands.send(Command::Create(path)),
-                Err(error) => {
-                    app.set_message(
-                        format!("No se pudo crear la biblioteca portable: {error}").into(),
-                    );
-                    Ok(())
-                }
-            }
+    let preferences_dir = settings::directory();
+    let remembered = match preferences_dir
+        .as_deref()
+        .map(settings::last_library)
+        .transpose()
+    {
+        Ok(path) => path.flatten(),
+        Err(error) => {
+            app.set_message(format!("No se pudo leer la última biblioteca: {error}").into());
+            None
+        }
+    };
+    if let Some(path) = startup_library(remembered, settings::portable_library()) {
+        if commands.send(Command::Open(path)).is_ok() {
+            app.set_library_opening(true);
         } else {
-            commands.send(Command::Create(path))
-        };
-        if result.is_err() {
-            app.set_message("No se pudo iniciar la biblioteca portable.".into());
+            app.set_message("No se pudo iniciar la apertura de la biblioteca.".into());
         }
     }
     if let Some(path) = settings::directory().map(|p| p.join("audio.json")) {
@@ -3072,7 +3352,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let midi_output_ids = Rc::new(RefCell::new(Vec::<String>::new()));
     let ids = midi_output_ids.clone();
     let midi_send = midi_commands.clone();
-    midi_window.on_connect_output(move |index| {
+    midi_window.on_midi_connect_output(move |index| {
         if index == 0 {
             let _ = midi_send.send(midi::MidiCommand::ConnectOutput(None));
         } else if let Some(id) = usize::try_from(index - 1)
@@ -3110,7 +3390,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let active_output = Rc::new(RefCell::new(player::OutputSelection::default()));
     let available = output_devices.clone();
     let weak_audio = audio_window.as_weak();
-    audio_window.on_device_changed(move |index| {
+    audio_window.on_audio_device_changed(move |index| {
         let (pairs, rates, buffers) = audio_capabilities(&available.borrow(), index);
         if let Some(window) = weak_audio.upgrade() {
             let pair_index = if pairs.is_empty() { -1 } else { 0 };
@@ -3158,7 +3438,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             Err(error) => {
                 if let Some(window) = weak_audio.upgrade() {
-                    window.set_message(error.clone().into());
+                    window.set_audio_message(error.clone().into());
                 }
                 if let Some(app) = weak.upgrade() {
                     app.set_message(error.into());
@@ -3183,7 +3463,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             Err(error) => {
                 if let Some(window) = weak_audio.upgrade() {
-                    window.set_message(error.clone().into());
+                    window.set_audio_message(error.clone().into());
                 }
                 if let Some(app) = weak.upgrade() {
                     app.set_message(error.into());
@@ -3195,7 +3475,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let send = commands.clone();
     app.on_choose_library(move || {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Selecciona una biblioteca de prueba")
+            .set_title("Selecciona una biblioteca existente")
             .pick_folder()
         {
             let _ = send.send(Command::Open(path));
@@ -3225,6 +3505,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let audio_weak = audio_window.as_weak();
     let midi_weak = midi_window.as_weak();
     app.on_import_files(move || {
+        if !weak.upgrade().is_some_and(|app| can_import(&app)) {
+            return;
+        }
         if let Some(paths) = rfd::FileDialog::new()
             .set_title("Importar loopers o audio")
             .add_filter(
@@ -3249,8 +3532,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }) else {
                 return;
             };
-            if let Some(app) = weak.upgrade() {
-                app.set_importing(true);
+            if let Some(app) = weak.upgrade().filter(can_import) {
                 app.set_message("Preparando importación…".into());
                 let _ = send.send(Command::ImportConfigured(paths, extract, copy));
             }
@@ -3259,6 +3541,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let send = commands.clone();
     let weak = app.as_weak();
     app.on_import_folder(move || {
+        if !weak.upgrade().is_some_and(|app| can_import(&app)) {
+            return;
+        }
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Selecciona una carpeta de loopers")
             .pick_folder()
@@ -3266,8 +3551,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some((extract, copy)) = ask_import_options() else {
                 return;
             };
-            if let Some(app) = weak.upgrade() {
-                app.set_importing(true);
+            if let Some(app) = weak.upgrade().filter(can_import) {
                 app.set_message("Buscando loopers en la carpeta…".into());
                 let _ = send.send(Command::ImportFolder(path, extract, copy));
             }
@@ -3276,11 +3560,10 @@ fn main() -> Result<(), slint::PlatformError> {
     let send = commands.clone();
     let weak = app.as_weak();
     app.on_import_tablist(move |url| {
-        if let Some(app) = weak.upgrade() {
-            if app.get_importing() || url.trim().is_empty() {
+        if let Some(app) = weak.upgrade().filter(can_import) {
+            if url.trim().is_empty() {
                 return;
             }
-            app.set_importing(true);
             app.set_message("Preparando importación de Tablist…".into());
             let _ = send.send(Command::ImportTablist(url.trim().to_owned()));
         }
@@ -3288,11 +3571,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let send = commands.clone();
     let weak = app.as_weak();
     app.on_import_random_tablist(move || {
-        if let Some(app) = weak.upgrade() {
-            if app.get_importing() || !app.get_library_open() {
-                return;
-            }
-            app.set_importing(true);
+        if let Some(app) = weak.upgrade().filter(can_import) {
             app.set_message("Buscando un looper aleatorio en Tablist…".into());
             let _ = send.send(Command::ImportRandomTablist);
         }
@@ -3627,6 +3906,35 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     let send = commands.clone();
+    let weak = app.as_weak();
+    app.on_configure_round_guide(move |text| match text.parse::<u32>() {
+        Ok(bars) if (1..=128).contains(&bars) => {
+            let _ = send.send(Command::ConfigureRounds(bars));
+        }
+        _ => {
+            if let Some(app) = weak.upgrade() {
+                app.set_message("Los compases deben estar entre 1 y 128.".into());
+            }
+        }
+    });
+    let send = commands.clone();
+    app.on_disable_round_guide(move || {
+        let _ = send.send(Command::ConfigureRounds(0));
+    });
+    let round_preferences = preferences_dir.as_ref().map(|dir| dir.join("rounds.json"));
+    let mut round_interval = round_preferences
+        .as_deref()
+        .and_then(|path| settings::read(path).ok().flatten())
+        .and_then(|value| value.as_u64())
+        .filter(|bars| (1..=128).contains(bars))
+        .unwrap_or(16) as u32;
+    app.set_round_guide_input(round_interval.to_string().into());
+    let send = commands.clone();
+    let startup_round_interval = round_interval;
+    app.on_toggle_round_guide(move || {
+        let _ = send.send(Command::ToggleRounds(startup_round_interval));
+    });
+    let send = commands.clone();
     app.on_seek_track(move |position| {
         let _ = send.send(Command::Seek(position));
     });
@@ -3702,7 +4010,12 @@ fn main() -> Result<(), slint::PlatformError> {
         for update in updates.try_iter().take(64) {
             match update {
                 Update::Library(path, tracks) => {
-                    if app.get_library_label().as_str() != path {
+                    let mut remembered_error = None;
+                    if active_library.borrow().as_ref() != Some(&path) {
+                        if let Some(preferences) = &preferences_dir {
+                            remembered_error = settings::remember_library(preferences, &path).err();
+                        }
+                        *active_library.borrow_mut() = Some(path.clone());
                         batch_missing.borrow_mut().clear();
                         if let Some(window) = batch_weak.upgrade() {
                             update_missing_rows(&window, &[]);
@@ -3723,7 +4036,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     playhead = Default::default();
                     generation = None;
                     latest_status = None;
-                    app.set_library_label(path.into());
+                    app.set_library_label(path.to_string_lossy().as_ref().into());
                     app.set_keyboard_track(-1);
                     app.set_keyboard_looper(-1);
                     app.set_library_open(true);
@@ -3737,8 +4050,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     app.set_collection_index(-1);
                     app.set_collection_key("".into());
                     app.set_collection_label("Todas las pistas".into());
-                    app.set_message("Biblioteca abierta. Selecciona una pista.".into());
+                    app.set_message(match remembered_error {
+                        Some(error) => {
+                            format!("Biblioteca abierta, pero no se pudo recordar: {error}").into()
+                        }
+                        None => "Biblioteca abierta. Selecciona una pista.".into(),
+                    });
                 }
+                Update::LibraryOpening(opening) => app.set_library_opening(opening),
                 Update::MissingAudio(root, track) => {
                     if let Some(window) = missing_weak.upgrade() {
                         if !window.get_restoring() || missing_target.borrow().is_none() {
@@ -3894,12 +4213,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     *active_output.borrow_mut() = selection.clone();
                     if let Some(window) = audio_weak.upgrade() {
                         show_output_selection(&window, &output_devices.borrow(), &selection);
-                        window.set_message("Salida de audio actualizada.".into());
+                        window.set_audio_message("Salida de audio actualizada.".into());
                     }
                 }
                 Update::AudioMessage(message) => {
                     if let Some(window) = audio_weak.upgrade() {
-                        window.set_message(message.as_str().into());
+                        window.set_audio_message(message.as_str().into());
                     }
                     app.set_message(message.into());
                 }
@@ -3924,16 +4243,15 @@ fn main() -> Result<(), slint::PlatformError> {
                         window.set_inputs(model);
                     }
                 }
-                Update::MidiOutputs(outputs) => {
-                    let mut ids = midi_output_ids.borrow_mut();
-                    ids.clear();
-                    let mut labels = vec![SharedString::from("Sin salida")];
-                    for output in outputs {
-                        ids.push(output.id);
-                        labels.push(output.name.into());
-                    }
+                Update::MidiOutputs(outputs, selected, connected) => {
+                    let (ids, labels, index) = midi_output_choices(outputs, selected.as_deref());
+                    *midi_output_ids.borrow_mut() = ids;
                     if let Some(window) = midi_weak.upgrade() {
                         window.set_outputs(ModelRc::new(VecModel::from(labels)));
+                        window.set_output_index(index);
+                        if selected.is_some() && !connected {
+                            window.set_midi_message("Salida MIDI recordada, pero no conectada. Actualiza los dispositivos para reintentar.".into());
+                        }
                     }
                 }
                 Update::MidiBindings(bindings) => {
@@ -3941,11 +4259,17 @@ fn main() -> Result<(), slint::PlatformError> {
                         let rows = midi::ACTION_LABELS
                             .iter()
                             .zip(bindings)
-                            .map(|(name, [first, second])| MidiRow {
-                                name: (*name).into(),
-                                first: first.into(),
-                                second: second.into(),
-                            })
+                            .map(
+                                |(name, [(first, first_reversed), (second, second_reversed)])| {
+                                    MidiRow {
+                                        name: (*name).into(),
+                                        first: first.into(),
+                                        second: second.into(),
+                                        first_reversed,
+                                        second_reversed,
+                                    }
+                                },
+                            )
                             .collect::<Vec<_>>();
                         window.set_bindings(ModelRc::new(VecModel::from(rows)));
                     }
@@ -3958,7 +4282,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 Update::MidiConnected(name) => {
                     if let Some(window) = midi_weak.upgrade() {
                         window.set_connected_input(name.into());
+                        window.set_last_received("".into());
                     }
+                }
+                Update::MidiReceived(message) => {
+                    if let Some(window) = midi_weak.upgrade() {
+                        window.set_last_received(message.into());
+                    }
+                }
+                Update::MidiInputActivity => {
+                    activity.set(Instant::now());
+                    app.set_idle_cover_visible(false);
                 }
                 Update::MidiLearning(learning) => {
                     if let Some(window) = midi_weak.upgrade() {
@@ -3968,7 +4302,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 Update::MidiMessage(message) => {
                     if let Some(window) = midi_weak.upgrade() {
-                        window.set_message(message.clone().into());
+                        window.set_midi_message(message.clone().into());
                     }
                     app.set_midi_message(message.into());
                 }
@@ -4042,12 +4376,15 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 Update::Message(message) => {
                     if let Some(window) = audio_weak.upgrade() {
-                        window.set_message(message.clone().into());
+                        window.set_audio_message(message.clone().into());
                     }
                     app.set_message(message.into());
                 }
                 Update::ImportCancelable(enabled) => {
                     app.set_import_cancelable(enabled);
+                    if enabled {
+                        app.set_importing(true);
+                    }
                     if let Some(window) = import_weak.upgrade() {
                         window.set_can_cancel(enabled);
                         if enabled {
@@ -4236,6 +4573,27 @@ fn main() -> Result<(), slint::PlatformError> {
                     app.set_random_enabled(enabled);
                     app.set_random_remaining(remaining.into());
                 }
+                Update::RoundGuide(bars) => {
+                    app.set_round_guide_bars(bars as i32);
+                    if bars > 0 {
+                        app.set_round_guide_input(bars.to_string().into());
+                        if bars != round_interval {
+                            match round_preferences.as_ref().map_or(Ok(()), |path| {
+                                settings::write(path, &serde_json::json!(bars))
+                            }) {
+                                Ok(()) => round_interval = bars,
+                                Err(error) => {
+                                    app.set_message(
+                                        format!(
+                                            "No se pudo guardar el intervalo de rondas: {error}"
+                                        )
+                                        .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 Update::Error(error) => {
                     let message = format!("Error: {error}");
                     if missing_target.borrow().is_some() {
@@ -4341,6 +4699,29 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn midi_output_choice_tracks_id_across_refresh_and_absence() {
+        use olooper_core::midi::MidiOutputInfo;
+        let output = |id: &str| MidiOutputInfo {
+            id: id.into(),
+            name: id.into(),
+        };
+        let (ids, _, index) = super::midi_output_choices(
+            vec![output("other"), output("controller")],
+            Some("controller"),
+        );
+        assert_eq!(index, 2);
+        assert_eq!(ids[(index - 1) as usize], "controller");
+        let (ids, labels, index) =
+            super::midi_output_choices(vec![output("other")], Some("controller"));
+        assert_eq!(ids[(index - 1) as usize], "controller");
+        assert!(labels[index as usize].contains("no disponible"));
+        assert_eq!(
+            super::midi_output_choices(vec![output("controller")], None).2,
+            0
+        );
+    }
+
+    #[test]
     fn remaining_track_clock_is_bounded_and_uses_track_seconds() {
         assert_eq!(super::remaining_track_time(1_200, 61_999), "1:00");
         assert_eq!(super::remaining_track_time(61_999, 61_999), "0:00");
@@ -4354,6 +4735,60 @@ mod tests {
         assert!(super::is_dropped_looper(Path::new("loop.ExE")));
         assert!(!super::is_dropped_looper(Path::new("loop.wav")));
         assert!(!super::is_dropped_looper(Path::new("loop.swf.txt")));
+    }
+
+    #[test]
+    fn startup_library_reopens_only_existing_catalogs() {
+        let temp = tempfile::tempdir().unwrap();
+        let preferences = temp.path().join("preferences");
+        let portable = temp.path().join("Library");
+        let remembered = temp.path().join("Mi biblioteca");
+        assert_eq!(settings::last_library(&preferences).unwrap(), None);
+        assert_eq!(startup_library(None, Some(portable.clone())), None);
+        assert!(!portable.exists());
+
+        drop(Library::open(&portable).unwrap());
+        drop(Library::open(&remembered).unwrap());
+        settings::remember_library(&preferences, &remembered).unwrap();
+        let saved = settings::last_library(&preferences).unwrap();
+        assert_eq!(
+            startup_library(saved.clone(), Some(portable.clone())),
+            Some(remembered.clone())
+        );
+        std::fs::remove_file(remembered.join("olooper.db")).unwrap();
+        assert_eq!(startup_library(saved.clone(), None), None);
+        assert_eq!(
+            startup_library(saved, Some(portable.clone())),
+            Some(portable)
+        );
+        assert!(!remembered.join("olooper.db").exists());
+    }
+
+    #[test]
+    fn worker_rejects_dropped_loopers_without_their_target_library() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("actual");
+        drop(Library::open(&root).unwrap());
+        let (commands, rx) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let handle = std::thread::spawn(move || worker(rx, tx));
+        let other = temp.path().join("otra");
+        let drop_files = || Command::ImportDropped(other.clone(), vec![other.join("loop.swf")]);
+        commands.send(drop_files()).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Error(error) if error.contains("primero")),
+        );
+        commands.send(Command::Open(root)).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::Library(..)));
+        commands.send(drop_files()).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::Error(error) if error.contains("cambió")),
+        );
+        drop(commands);
+        handle.join().unwrap();
+        assert!(!other.exists());
     }
     #[test]
     fn empty_waveform_does_not_panic() {
@@ -4593,15 +5028,13 @@ mod tests {
                     slint::platform::set_platform(Box::new(SharedPlatform(windows.clone())))
                         .is_ok()
                 );
-                let audio = AudioWindow::new().unwrap();
-                let midi = MidiWindow::new().unwrap();
-                midi.set_bindings(ModelRc::new(VecModel::from(vec![MidiRow {
+                let preferences = PreferencesWindow::new().unwrap();
+                preferences.set_bindings(ModelRc::new(VecModel::from(vec![MidiRow {
                     name: "Reproducir / pausar".into(),
                     first: "Canal 1 · Note 60".into(),
                     second: "Canal 16 · CC 127".into(),
+                    ..Default::default()
                 }])));
-                let shortcuts = ShortcutsWindow::new().unwrap();
-                let preferences = PreferencesWindow::new().unwrap();
                 let bpm = BpmWindow::new().unwrap();
                 let batch = BpmBatchWindow::new().unwrap();
                 batch.set_status("Finalizado · 1 audio ausente".into());
@@ -4618,20 +5051,14 @@ mod tests {
                 let missing = MissingAudioWindow::new().unwrap();
                 missing.set_track_title("Loop sin archivo".into());
                 missing.set_expected_path("Biblioteca/Looper/Loop.wav".into());
-                audio.show().unwrap();
-                midi.show().unwrap();
-                shortcuts.show().unwrap();
                 preferences.show().unwrap();
                 bpm.show().unwrap();
                 batch.show().unwrap();
                 report.show().unwrap();
                 missing.show().unwrap();
-                assert_eq!(windows.borrow().len(), 8);
+                assert_eq!(windows.borrow().len(), 5);
                 for (window, (name, width, height)) in windows.borrow().iter().zip([
-                    ("Audio", 560, 460),
-                    ("MIDI", 600, 680),
-                    ("Atajos", 470, 310),
-                    ("Preferencias", 560, 420),
+                    ("Preferencias", 800, 700),
                     ("BPM", 440, 270),
                     ("Reanálisis de BPM", 680, 430),
                     ("Importación", 650, 460),
@@ -4647,6 +5074,20 @@ mod tests {
                     assert!(
                         heading.iter().filter(|pixel| pixel.r > 150).count() > 25,
                         "{name}: no se dibujó la cabecera"
+                    );
+                }
+                for tab in 1..=3 {
+                    preferences.set_tab(tab);
+                    let window = windows.borrow()[0].clone();
+                    window.request_redraw();
+                    let mut pixels = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(800, 700);
+                    assert!(window.draw_if_needed(|renderer| {
+                        renderer.render(pixels.make_mut_slice(), 800);
+                    }));
+                    let content = &pixels.as_slice()[90 * 800..180 * 800];
+                    assert!(
+                        content.iter().any(|pixel| pixel.r > 150),
+                        "pestaña {tab} vacía"
                     );
                 }
             })
@@ -4936,6 +5377,11 @@ mod tests {
                 };
                 press(" ");
                 assert_eq!(paused.get(), 1);
+                let toggled = Rc::new(Cell::new(0));
+                let toggles = toggled.clone();
+                app.on_toggle_round_guide(move || toggles.set(toggles.get() + 1));
+                press("g");
+                assert_eq!(toggled.get(), 1);
                 let typed = Rc::new(RefCell::new(SharedString::default()));
                 let query = typed.clone();
                 app.on_search_tracks(move |text| *query.borrow_mut() = text);
@@ -4962,7 +5408,9 @@ mod tests {
                 });
                 press("x");
                 press(" ");
-                assert_eq!(typed.borrow().as_str(), "x ");
+                press("g");
+                assert_eq!(typed.borrow().as_str(), "x g");
+                assert_eq!(toggled.get(), 1);
                 assert_eq!(paused.get(), 1);
                 press("\u{1b}");
                 assert!(typed.borrow().is_empty());
@@ -5448,6 +5896,26 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+        commands.send(Command::ToggleCurrentFavorite).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::TrackChanged(0, track) if track.favorite),
+        );
+        commands.send(Command::ToggleCurrentFavorite).unwrap();
+        wait_for(
+            &updates,
+            |u| matches!(u, Update::TrackChanged(0, track) if !track.favorite),
+        );
+        commands.send(Command::ToggleRounds(12)).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::RoundGuide(12)));
+        commands.send(Command::ConfigureRounds(129)).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::Error(_)));
+        commands.send(Command::ToggleRounds(16)).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::RoundGuide(0)));
+        commands.send(Command::ToggleRounds(16)).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::RoundGuide(12)));
+        commands.send(Command::ConfigureRounds(0)).unwrap();
+        wait_for(&updates, |u| matches!(u, Update::RoundGuide(0)));
         commands.send(Command::Pause).unwrap();
         wait_for(
             &updates,
@@ -5564,7 +6032,9 @@ mod tests {
         let last = other_wav.len() - 1;
         other_wav[last] = 1;
         std::fs::write(&other, other_wav).unwrap();
-        commands.send(Command::Import(vec![other])).unwrap();
+        commands
+            .send(Command::ImportConfigured(vec![other], false, false))
+            .unwrap();
         wait_for(&updates, |u| matches!(u, Update::ImportFinished(_)));
         commands.send(Command::RandomNow).unwrap();
         let other_id = match wait_for(&updates, |u| matches!(u, Update::Loaded(..))) {
@@ -5730,7 +6200,11 @@ mod tests {
         commands.send(Command::Open(root.clone())).unwrap();
         wait_for(&updates, |u| matches!(u, Update::Library(..)));
         commands
-            .send(Command::Import(vec![source.clone()]))
+            .send(Command::ImportConfigured(
+                vec![source.clone()],
+                false,
+                false,
+            ))
             .unwrap();
         match wait_for(&updates, |u| matches!(u, Update::ImportFinished(_))) {
             Update::ImportFinished(summary) => assert!(summary.contains("1 añadidas"), "{summary}"),
@@ -5777,6 +6251,10 @@ mod tests {
             current = next;
             assert_eq!(played.len(), expected_seen);
         }
+        let (_, reset_cycle) =
+            choose_random(&cycle, &[0, 1, 2], Some(current), &played, &mut rng).unwrap();
+        assert!(reset_cycle);
+        assert_eq!(played.len(), 3, "prefetch must not reset the history");
         let next = random_candidate(&cycle, &[0, 1, 2], Some(current), &mut played, &mut rng)
             .unwrap()
             .id;

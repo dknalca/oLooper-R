@@ -1,5 +1,16 @@
 # 380 — Arrastrar loopers, reproducir pistas y consultar importaciones
 
+## Biblioteca al arrancar
+
+- Slint recuerda la última biblioteca abierta correctamente y trata de reabrirla.
+  En modo portable, si la ruta recordada no está disponible, puede abrir la
+  biblioteca existente junto al ejecutable.
+- Si no consigue abrir ninguna, ofrece **Crear biblioteca…** y **Seleccionar
+  biblioteca…**. Crear requiere una carpeta vacía y confirmación; arrancar la
+  aplicación no crea una biblioteca.
+- Los archivos soltados antes de abrir una biblioteca se descartan. Si se cambia
+  de biblioteca antes de procesar un arrastre, hay que volver a soltar los archivos.
+
 ## Archivos externos
 
 - Al soltar archivos SWF o EXE sobre la ventana con una biblioteca abierta, se
