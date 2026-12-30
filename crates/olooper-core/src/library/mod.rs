@@ -178,31 +178,6 @@ fn playlist_name(raw: &str) -> Result<String, String> {
     Ok(sanitize_name(raw))
 }
 
-fn compact_playlist_positions(
-    tx: &rusqlite::Transaction<'_>,
-    playlist_id: i64,
-) -> Result<(), String> {
-    let mut statement = tx
-        .prepare("SELECT track_id FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position")
-        .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([playlist_id], |row| row.get::<_, i64>(0))
-        .map_err(|error| error.to_string())?;
-    let track_ids = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
-    drop(statement);
-    for (position, track_id) in track_ids.iter().enumerate() {
-        tx.execute(
-            "UPDATE playlist_tracks SET position=?1 WHERE playlist_id=?2 AND track_id=?3",
-            rusqlite::params![position as i64, playlist_id, track_id],
-        )
-        .map_err(|error| error.to_string())?;
-    }
-
-    Ok(())
-}
-
 fn is_windows_reserved_name(name: &str) -> bool {
     let stem = name
         .split('.')
@@ -629,10 +604,13 @@ impl Library {
     }
 
     pub fn add_track_to_playlist(&self, playlist_id: i64, track_id: i64) -> Result<bool, String> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|error| error.to_string())?;
+        // Reserve the writer before reading positions so a concurrent commit
+        // cannot invalidate the snapshot before the insert.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|error| error.to_string())?;
         let playlist_exists: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM playlists WHERE id=?1)",
@@ -662,8 +640,8 @@ impl Library {
             .map_err(|error| error.to_string())?;
         let changed = tx
             .execute(
-                "INSERT OR IGNORE INTO playlist_tracks(playlist_id,track_id,position) \
-                 VALUES (?1,?2,?3)",
+                "INSERT INTO playlist_tracks(playlist_id,track_id,position) \
+                 VALUES (?1,?2,?3) ON CONFLICT(playlist_id,track_id) DO NOTHING",
                 rusqlite::params![playlist_id, track_id, position],
             )
             .map_err(|error| error.to_string())?;
@@ -694,7 +672,7 @@ impl Library {
             )
             .map_err(|error| error.to_string())?;
         if changed == 1 {
-            compact_playlist_positions(&tx, playlist_id)?;
+            // Positions are ordering keys; gaps do not affect readers.
             tx.execute(
                 "UPDATE playlists SET updated_at=?1 WHERE id=?2",
                 rusqlite::params![now_secs(), playlist_id],
@@ -710,10 +688,11 @@ impl Library {
         if unique.len() != track_ids.len() {
             return Err("playlist order contains duplicate tracks".to_string());
         }
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|error| error.to_string())?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|error| error.to_string())?;
         let playlist_exists: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM playlists WHERE id=?1)",

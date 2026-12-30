@@ -114,7 +114,7 @@ const ACTION_IDS: [&str; 20] = [
 ];
 pub const ACTION_LABELS: [&str; 20] = [
     "Reproducir / pausar",
-    "Marcar / desmarcar Favoritos",
+    "Añadir / quitar el loop de Favoritas",
     "Bucle",
     "Random",
     "Anterior",
@@ -345,6 +345,42 @@ fn parse_map(data: &[u8]) -> Result<Bindings, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event() -> MidiMessage {
+        MidiMessage {
+            input_id: "input".into(),
+            input_name: "Input".into(),
+            kind: MidiMessageKind::Note,
+            channel: 1,
+            number: 42,
+            value: 100,
+        }
+    }
+
+    #[test]
+    fn midi_input_wakes_worker_and_queued_commands_take_priority() {
+        let (command_tx, command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        command_tx.send(MidiCommand::Refresh).unwrap();
+        event_tx.send(event()).unwrap();
+        assert!(matches!(
+            next_work(&command_rx, &event_rx, Duration::from_secs(3)),
+            Work::Command(MidiCommand::Refresh)
+        ));
+        assert!(matches!(
+            next_work(&command_rx, &event_rx, Duration::from_secs(3)),
+            Work::Event(_)
+        ));
+
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = next_work(&command_rx, &event_rx, Duration::from_secs(3));
+            result_tx.send(matches!(result, Work::Event(_))).unwrap();
+        });
+        event_tx.send(event()).unwrap();
+        assert!(result_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        worker.join().unwrap();
+    }
 
     #[test]
     fn output_preference_round_trips_and_rejects_invalid_data() {
@@ -676,6 +712,30 @@ fn refresh_outputs(
     }
 }
 
+enum Work {
+    Command(MidiCommand),
+    Event(MidiMessage),
+    Idle,
+    Disconnected,
+}
+
+// Configuration commands take priority; otherwise sleep on MIDI input so that
+// a controller event wakes the worker instead of waiting for the polling period.
+fn next_work(
+    commands: &mpsc::Receiver<MidiCommand>,
+    events: &mpsc::Receiver<MidiMessage>,
+    timeout: Duration,
+) -> Work {
+    match commands.try_recv() {
+        Ok(command) => Work::Command(command),
+        Err(mpsc::TryRecvError::Disconnected) => Work::Disconnected,
+        Err(mpsc::TryRecvError::Empty) => match events.recv_timeout(timeout) {
+            Ok(event) => Work::Event(event),
+            Err(_) => Work::Idle,
+        },
+    }
+}
+
 pub fn worker(
     rx: mpsc::Receiver<MidiCommand>,
     commands: mpsc::Sender<Command>,
@@ -731,191 +791,151 @@ pub fn worker(
     let mut learning = None;
     let mut connected_id = None;
     loop {
-        match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(MidiCommand::Refresh) => {
-                match midi::list_inputs() {
-                    Ok(inputs) => {
-                        let _ = updates.send(Update::MidiInputs(inputs));
+        let first_event = match next_work(&rx, &incoming, Duration::from_millis(25)) {
+            Work::Event(event) => Some(event),
+            work => {
+                match work {
+                    Work::Command(MidiCommand::Refresh) => {
+                        match midi::list_inputs() {
+                            Ok(inputs) => {
+                                let _ = updates.send(Update::MidiInputs(inputs));
+                            }
+                            Err(error) => {
+                                let _ = updates.send(Update::MidiMessage(format!("MIDI: {error}")));
+                            }
+                        }
+                        refresh_outputs(&mut manager, &bindings, &selected_output, true, &updates);
                     }
-                    Err(error) => {
-                        let _ = updates.send(Update::MidiMessage(format!("MIDI: {error}")));
+                    Work::Command(MidiCommand::Connect(id)) => {
+                        let events = events.clone();
+                        let activity = input_activity.clone();
+                        match manager.connect_with_activity(
+                            &id,
+                            move |message| {
+                                let _ = events.send(message);
+                            },
+                            move || {
+                                activity.store(true, Ordering::Relaxed);
+                            },
+                        ) {
+                            Ok(info) => {
+                                for key in bindings.keys().copied() {
+                                    set_light(&mut manager, key, false);
+                                }
+                                bindings = saved.get(&info.id).cloned().unwrap_or_default();
+                                for key in bindings.keys().copied() {
+                                    set_light(&mut manager, key, true);
+                                }
+                                send_bindings(&bindings, &updates);
+                                pressed_cc.clear();
+                                learning = None;
+                                connected_id = Some(info.id);
+                                let _ = updates.send(Update::MidiLearning(None));
+                                let _ = updates.send(Update::MidiConnected(info.name.clone()));
+                                let _ = updates.send(Update::MidiMessage(format!(
+                                    "Conectado: {}. Selecciona una acción y pulsa Aprender.",
+                                    info.name
+                                )));
+                            }
+                            Err(error) => {
+                                for key in bindings.keys().copied() {
+                                    set_light(&mut manager, key, false);
+                                }
+                                connected_id = None;
+                                learning = None;
+                                pressed_cc.clear();
+                                let _ = updates.send(Update::MidiLearning(None));
+                                let _ = updates.send(Update::MidiConnected(String::new()));
+                                let _ = updates.send(Update::MidiMessage(format!("MIDI: {error}")));
+                            }
+                        }
                     }
-                }
-                refresh_outputs(&mut manager, &bindings, &selected_output, true, &updates);
-            }
-            Ok(MidiCommand::Connect(id)) => {
-                let events = events.clone();
-                let activity = input_activity.clone();
-                match manager.connect_with_activity(
-                    &id,
-                    move |message| {
-                        let _ = events.send(message);
-                    },
-                    move || {
-                        activity.store(true, Ordering::Relaxed);
-                    },
-                ) {
-                    Ok(info) => {
+                    Work::Command(MidiCommand::Disconnect) => {
                         for key in bindings.keys().copied() {
                             set_light(&mut manager, key, false);
                         }
-                        bindings = saved.get(&info.id).cloned().unwrap_or_default();
-                        for key in bindings.keys().copied() {
-                            set_light(&mut manager, key, true);
-                        }
-                        send_bindings(&bindings, &updates);
-                        pressed_cc.clear();
-                        learning = None;
-                        connected_id = Some(info.id);
-                        let _ = updates.send(Update::MidiLearning(None));
-                        let _ = updates.send(Update::MidiConnected(info.name.clone()));
-                        let _ = updates.send(Update::MidiMessage(format!(
-                            "Conectado: {}. Selecciona una acción y pulsa Aprender.",
-                            info.name
-                        )));
-                    }
-                    Err(error) => {
-                        for key in bindings.keys().copied() {
-                            set_light(&mut manager, key, false);
-                        }
+                        manager.disconnect();
                         connected_id = None;
                         learning = None;
                         pressed_cc.clear();
                         let _ = updates.send(Update::MidiLearning(None));
                         let _ = updates.send(Update::MidiConnected(String::new()));
-                        let _ = updates.send(Update::MidiMessage(format!("MIDI: {error}")));
+                        let _ = updates.send(Update::MidiMessage("MIDI desconectado.".into()));
                     }
-                }
-            }
-            Ok(MidiCommand::Disconnect) => {
-                for key in bindings.keys().copied() {
-                    set_light(&mut manager, key, false);
-                }
-                manager.disconnect();
-                connected_id = None;
-                learning = None;
-                pressed_cc.clear();
-                let _ = updates.send(Update::MidiLearning(None));
-                let _ = updates.send(Update::MidiConnected(String::new()));
-                let _ = updates.send(Update::MidiMessage("MIDI desconectado.".into()));
-            }
-            Ok(MidiCommand::ConnectOutput(id)) => {
-                if let Some(id) = id {
-                    match manager.connect_output(&id) {
-                        Ok(info) => {
-                            for key in bindings.keys().copied() {
-                                set_light(&mut manager, key, true);
+                    Work::Command(MidiCommand::ConnectOutput(id)) => {
+                        if let Some(id) = id {
+                            match manager.connect_output(&id) {
+                                Ok(info) => {
+                                    for key in bindings.keys().copied() {
+                                        set_light(&mut manager, key, true);
+                                    }
+                                    selected_output = Some(info.id.clone());
+                                    let _ = updates.send(Update::MidiMessage(format!(
+                                        "Salida MIDI conectada: {}.",
+                                        info.name
+                                    )));
+                                    save_output_preference(
+                                        output_path.as_deref(),
+                                        selected_output.as_deref(),
+                                        &updates,
+                                    );
+                                }
+                                Err(error) => {
+                                    let _ =
+                                        updates.send(Update::MidiMessage(format!("MIDI: {error}")));
+                                }
                             }
-                            selected_output = Some(info.id.clone());
+                        } else {
+                            for key in bindings.keys().copied() {
+                                set_light(&mut manager, key, false);
+                            }
+                            manager.disconnect_output();
+                            selected_output = None;
+                            let _ = updates
+                                .send(Update::MidiMessage("Salida MIDI desconectada.".into()));
+                            save_output_preference(output_path.as_deref(), None, &updates);
+                        }
+                        refresh_outputs(&mut manager, &bindings, &selected_output, false, &updates);
+                    }
+                    Work::Command(MidiCommand::Learn(index, slot)) => {
+                        if manager.connected_input().is_some()
+                            && index < ACTION_LABELS.len()
+                            && slot < 2
+                        {
+                            if slot > action_keys(&bindings, index).len() {
+                                let _ = updates.send(Update::MidiMessage(
+                                    "Asigna primero el control 1.".into(),
+                                ));
+                                continue;
+                            }
+                            learning = Some((index, slot));
+                            let _ = updates.send(Update::MidiLearning(learning));
                             let _ = updates.send(Update::MidiMessage(format!(
-                                "Salida MIDI conectada: {}.",
-                                info.name
-                            )));
-                            save_output_preference(
-                                output_path.as_deref(),
-                                selected_output.as_deref(),
-                                &updates,
-                            );
-                        }
-                        Err(error) => {
-                            let _ = updates.send(Update::MidiMessage(format!("MIDI: {error}")));
-                        }
-                    }
-                } else {
-                    for key in bindings.keys().copied() {
-                        set_light(&mut manager, key, false);
-                    }
-                    manager.disconnect_output();
-                    selected_output = None;
-                    let _ = updates.send(Update::MidiMessage("Salida MIDI desconectada.".into()));
-                    save_output_preference(output_path.as_deref(), None, &updates);
-                }
-                refresh_outputs(&mut manager, &bindings, &selected_output, false, &updates);
-            }
-            Ok(MidiCommand::Learn(index, slot)) => {
-                if manager.connected_input().is_some() && index < ACTION_LABELS.len() && slot < 2 {
-                    if slot > action_keys(&bindings, index).len() {
-                        let _ = updates
-                            .send(Update::MidiMessage("Asigna primero el control 1.".into()));
-                        continue;
-                    }
-                    learning = Some((index, slot));
-                    let _ = updates.send(Update::MidiLearning(learning));
-                    let _ = updates.send(Update::MidiMessage(format!(
                         "{} · control {}: pulsa o mueve el control MIDI que quieras asignar.",
                         ACTION_LABELS[index],
                         slot + 1
                     )));
-                } else {
-                    let _ = updates.send(Update::MidiMessage(
-                        "Conecta una entrada MIDI primero.".into(),
-                    ));
-                }
-            }
-            Ok(MidiCommand::CancelLearn) => {
-                if learning.take().is_some() {
-                    let _ = updates.send(Update::MidiLearning(None));
-                    let _ = updates.send(Update::MidiMessage("Aprendizaje cancelado.".into()));
-                }
-            }
-            Ok(MidiCommand::Clear(index, slot)) => {
-                if let Some(key) = action_keys(&bindings, index).get(slot).copied() {
-                    set_light(&mut manager, key, false);
-                    bindings.remove(&key);
-                }
-                if learning.is_some_and(|(action, _)| action == index) {
-                    learning = None;
-                    let _ = updates.send(Update::MidiLearning(None));
-                }
-                send_bindings(&bindings, &updates);
-                save_bindings(
-                    &manager,
-                    &bindings,
-                    &mut saved,
-                    settings_path.as_deref(),
-                    &updates,
-                );
-            }
-            Ok(MidiCommand::ToggleEncoderReverse(slot)) => {
-                if connected_id.is_none() {
-                    continue;
-                }
-                let keys = action_keys(&bindings, LIBRARY_ENCODER);
-                let Some(key) = keys.get(slot).filter(|key| key.0 == MidiMessageKind::Cc) else {
-                    continue;
-                };
-                if let Some(binding) = bindings.get_mut(key) {
-                    binding.reversed = !binding.reversed;
-                    send_bindings(&bindings, &updates);
-                    save_bindings(
-                        &manager,
-                        &bindings,
-                        &mut saved,
-                        settings_path.as_deref(),
-                        &updates,
-                    );
-                }
-            }
-            Ok(MidiCommand::Import(path)) => {
-                let result = (|| {
-                    let mut data = Vec::new();
-                    std::fs::File::open(path)
-                        .map_err(|e| e.to_string())?
-                        .take(64 * 1024 + 1)
-                        .read_to_end(&mut data)
-                        .map_err(|e| e.to_string())?;
-                    parse_map(&data)
-                })();
-                match result {
-                    Ok(imported) => {
-                        learning = None;
-                        let _ = updates.send(Update::MidiLearning(None));
-                        for key in bindings.keys().copied() {
-                            set_light(&mut manager, key, false);
+                        } else {
+                            let _ = updates.send(Update::MidiMessage(
+                                "Conecta una entrada MIDI primero.".into(),
+                            ));
                         }
-                        bindings = imported;
-                        for key in bindings.keys().copied() {
-                            set_light(&mut manager, key, true);
+                    }
+                    Work::Command(MidiCommand::CancelLearn) => {
+                        if learning.take().is_some() {
+                            let _ = updates.send(Update::MidiLearning(None));
+                            let _ =
+                                updates.send(Update::MidiMessage("Aprendizaje cancelado.".into()));
+                        }
+                    }
+                    Work::Command(MidiCommand::Clear(index, slot)) => {
+                        if let Some(key) = action_keys(&bindings, index).get(slot).copied() {
+                            set_light(&mut manager, key, false);
+                            bindings.remove(&key);
+                        }
+                        if learning.is_some_and(|(action, _)| action == index) {
+                            learning = None;
+                            let _ = updates.send(Update::MidiLearning(None));
                         }
                         send_bindings(&bindings, &updates);
                         save_bindings(
@@ -925,38 +945,94 @@ pub fn worker(
                             settings_path.as_deref(),
                             &updates,
                         );
-                        let _ = updates.send(Update::MidiMessage("Mapa MIDI importado.".into()));
                     }
-                    Err(error) => {
-                        let _ = updates.send(Update::MidiMessage(format!(
-                            "No se importó el mapa: {error}"
-                        )));
+                    Work::Command(MidiCommand::ToggleEncoderReverse(slot)) => {
+                        if connected_id.is_none() {
+                            continue;
+                        }
+                        let keys = action_keys(&bindings, LIBRARY_ENCODER);
+                        let Some(key) = keys.get(slot).filter(|key| key.0 == MidiMessageKind::Cc)
+                        else {
+                            continue;
+                        };
+                        if let Some(binding) = bindings.get_mut(key) {
+                            binding.reversed = !binding.reversed;
+                            send_bindings(&bindings, &updates);
+                            save_bindings(
+                                &manager,
+                                &bindings,
+                                &mut saved,
+                                settings_path.as_deref(),
+                                &updates,
+                            );
+                        }
                     }
+                    Work::Command(MidiCommand::Import(path)) => {
+                        let result = (|| {
+                            let mut data = Vec::new();
+                            std::fs::File::open(path)
+                                .map_err(|e| e.to_string())?
+                                .take(64 * 1024 + 1)
+                                .read_to_end(&mut data)
+                                .map_err(|e| e.to_string())?;
+                            parse_map(&data)
+                        })();
+                        match result {
+                            Ok(imported) => {
+                                learning = None;
+                                let _ = updates.send(Update::MidiLearning(None));
+                                for key in bindings.keys().copied() {
+                                    set_light(&mut manager, key, false);
+                                }
+                                bindings = imported;
+                                for key in bindings.keys().copied() {
+                                    set_light(&mut manager, key, true);
+                                }
+                                send_bindings(&bindings, &updates);
+                                save_bindings(
+                                    &manager,
+                                    &bindings,
+                                    &mut saved,
+                                    settings_path.as_deref(),
+                                    &updates,
+                                );
+                                let _ = updates
+                                    .send(Update::MidiMessage("Mapa MIDI importado.".into()));
+                            }
+                            Err(error) => {
+                                let _ = updates.send(Update::MidiMessage(format!(
+                                    "No se importó el mapa: {error}"
+                                )));
+                            }
+                        }
+                    }
+                    Work::Command(MidiCommand::Export(path)) => {
+                        let result = export_map(&bindings).and_then(|json| {
+                            std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(path)
+                                .and_then(|mut file| file.write_all(json.as_bytes()))
+                                .map_err(|e| e.to_string())
+                        });
+                        let message = match result {
+                            Ok(()) => "Mapa MIDI exportado.".into(),
+                            Err(error) => format!("No se exportó el mapa: {error}"),
+                        };
+                        let _ = updates.send(Update::MidiMessage(message));
+                    }
+                    Work::Disconnected => return,
+                    Work::Idle => {}
+                    Work::Event(_) => unreachable!(),
                 }
+                None
             }
-            Ok(MidiCommand::Export(path)) => {
-                let result = export_map(&bindings).and_then(|json| {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(path)
-                        .and_then(|mut file| file.write_all(json.as_bytes()))
-                        .map_err(|e| e.to_string())
-                });
-                let message = match result {
-                    Ok(()) => "Mapa MIDI exportado.".into(),
-                    Err(error) => format!("No se exportó el mapa: {error}"),
-                };
-                let _ = updates.send(Update::MidiMessage(message));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
+        };
         if input_activity.swap(false, Ordering::Relaxed) {
             let _ = updates.send(Update::MidiInputActivity);
         }
         let mut last_received = None;
-        for event in incoming.try_iter().take(256) {
+        for event in first_event.into_iter().chain(incoming.try_iter()).take(256) {
             if connected_id.as_deref() != Some(event.input_id.as_str()) {
                 continue;
             }

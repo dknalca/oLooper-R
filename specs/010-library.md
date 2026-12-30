@@ -1,5 +1,23 @@
 # 010 — Library (SQLite + filesystem)
 
+## Audio local y navegación en Slint
+
+El selector admite WAV, MP3, FLAC, Ogg Vorbis (.ogg/.oga), AAC, AIFF
+(.aif/.aiff), AIFC con codificación compatible y M4A/MP4 con AAC o ALAC.
+El núcleo valida el contenido al importar. La extensión no garantiza que
+se admita el códec. El arrastre de contenedores sigue limitado a SWF y EXE.
+
+El botón Importar acepta archivos y carpetas en un lote en macOS. El trabajador
+usa el mismo recorrido acotado y cancelable para todas las carpetas del lote,
+busca SWF/EXE y no vuelve a recorrer subcarpetas ya visitadas. En otros sistemas,
+el botón reúne los selectores separados en un menú.
+
+Al crear una playlist o añadir una pista, la vista incorpora el resultado
+de SQLite en memoria. Añadir una pista solo recalcula las filas si la
+playlist afectada es la activa. Por debajo de 680 px de alto las filas
+miden 29 px; con menos de 740 px de ancho de tabla se oculta la columna
+Audio para conservar espacio para los títulos, manteniendo Formato.
+
 ## Scope
 
 Persistent catalog of loopers/tracks. SQLite stores metadata; audio stays as
@@ -39,7 +57,9 @@ slots.
    rename, delete, add/remove tracks, and change order. Playlist membership does
    not copy audio or change owning groups; playback navigation follows playlist
    order. Removing a track removes its playlist references; deleting a playlist
-   leaves all tracks untouched.
+   leaves all tracks untouched. Removing a reference keeps the order of the
+   remaining entries without renumbering them. New entries append at the end.
+   An append or reorder reserves the SQLite writer before reading playlist state.
 8. Users can reorder source-looper groups by dragging them in the left pane. The
    order persists across restarts; newly imported groups are appended.
 9. A source-looper group can be renamed, revealed in the file manager, or

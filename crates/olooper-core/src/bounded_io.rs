@@ -2,17 +2,26 @@ use std::io::Read;
 
 /// Open first without waiting for FIFO writers, then validate that descriptor.
 pub fn open_regular(path: impl AsRef<std::path::Path>) -> std::io::Result<std::fs::File> {
-    open_regular_with_access(path.as_ref(), false)
+    open_regular_with_access(path.as_ref(), false, true)
+}
+
+/// Open a regular file without following a symlink at the final component.
+pub(crate) fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_regular_with_access(path, false, false)
 }
 
 /// Open an existing regular file for in-place metadata updates.
 pub fn open_regular_for_update(
     path: impl AsRef<std::path::Path>,
 ) -> std::io::Result<std::fs::File> {
-    open_regular_with_access(path.as_ref(), true)
+    open_regular_with_access(path.as_ref(), true, true)
 }
 
-fn open_regular_with_access(path: &std::path::Path, write: bool) -> std::io::Result<std::fs::File> {
+fn open_regular_with_access(
+    path: &std::path::Path,
+    write: bool,
+    follow_symlink: bool,
+) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(write);
     // Opening a FIFO for reading can otherwise block before we can inspect it.
@@ -21,16 +30,35 @@ fn open_regular_with_access(path: &std::path::Path, write: bool) -> std::io::Res
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        let flags = libc::O_NONBLOCK | if follow_symlink { 0 } else { libc::O_NOFOLLOW };
+        options.custom_flags(flags);
+    }
+    #[cfg(windows)]
+    if !follow_symlink {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || (!follow_symlink && is_link(&metadata)) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "input is not a regular file",
         ));
     }
     Ok(file)
+}
+
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
 }
 
 /// Inspect and read the same regular descriptor, including a growth cap.

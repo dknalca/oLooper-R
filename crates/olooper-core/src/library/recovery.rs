@@ -50,12 +50,15 @@ impl Library {
             }
             let directory = entry.path();
             let manifest_path = directory.join("manifest.json");
-            if !manifest_path.exists() {
-                continue;
-            } // Legacy quarantine: never guess ownership.
+            let file = match crate::bounded_io::open_regular_nofollow(&manifest_path) {
+                Ok(file) => file,
+                // Legacy quarantine: never guess ownership.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("cannot read recovery manifest: {error}")),
+            };
             let mut data = Vec::new();
-            crate::bounded_io::open_regular(&manifest_path)
-                .and_then(|file| file.take(16 * 1024 * 1024 + 1).read_to_end(&mut data))
+            file.take(16 * 1024 * 1024 + 1)
+                .read_to_end(&mut data)
                 .map_err(|e| format!("cannot read recovery manifest: {e}"))?;
             if data.len() > 16 * 1024 * 1024 {
                 return Err("recovery manifest exceeds 16 MiB".into());

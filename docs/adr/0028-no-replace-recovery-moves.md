@@ -18,6 +18,11 @@ without replace or cross-volume-copy flags. Do not fall back to a destructive
 ordinary rename if the operation is unsupported. Staged files and manifests
 remain available for recovery when a destination conflict causes failure.
 
+Open the quarantine manifest as a regular file without following a link at
+the final path component. A linked manifest is rejected before restoration or
+cleanup; a staged audio symlink can still be moved back as a link. This does
+not pin the quarantine's parent directories against concurrent replacement.
+
 This does not make the entire metadata-write protocol immune to external
 concurrent modifications. In particular, Unix Serato's final replacement is
 still an intentional overwrite and log directory/rotation paths retain other

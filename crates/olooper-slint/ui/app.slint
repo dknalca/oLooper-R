@@ -288,10 +288,12 @@ component AppHeader inherits Rectangle {
     in property <bool> tablist-open;
     in property <string> library-label;
     in property <string> practice-time;
+    in property <bool> mixed-import-available;
     callback choose-library();
     callback create-library();
     callback import-files();
     callback import-folder();
+    callback import-mixed();
     callback toggle-tablist();
     callback preferences();
     callback audio();
@@ -311,8 +313,22 @@ component AppHeader inherits Rectangle {
         if root.width >= 1000px: Cell { text: "v0.9.3 · sin publicar"; font-size: 10px; }
         Action { text: "Biblioteca…"; enabled: !root.importing; clicked => { root.choose-library(); } }
         Action { text: "Crear…"; enabled: !root.importing; clicked => { root.create-library(); } }
-        Action { text: root.importing ? "Importando…" : "Importar archivos"; enabled: root.library-open && !root.importing; clicked => { root.import-files(); } }
-        Action { text: "Carpeta…"; enabled: root.library-open && !root.importing; clicked => { root.import-folder(); } }
+        Action {
+            text: root.importing ? "Importando…" : root.mixed-import-available ? "Importar…" : "Importar ▾";
+            enabled: root.library-open && !root.importing;
+            clicked => { if root.mixed-import-available { root.import-mixed(); } else { import-menu.show(); } }
+            import-menu := PopupWindow {
+                x: 0px; y: 30px; width: 184px; height: 68px;
+                Rectangle {
+                    background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 5px;
+                    VerticalBox {
+                        padding: 5px; spacing: 2px;
+                        Action { text: "Archivos…"; left-aligned: true; clicked => { import-menu.close(); root.import-files(); } }
+                        Action { text: "Carpeta…"; left-aligned: true; clicked => { import-menu.close(); root.import-folder(); } }
+                    }
+                }
+            }
+        }
         Action { text: "Tablist"; active: root.tablist-open; clicked => { root.toggle-tablist(); } }
         Cell { text: root.library-label; font-size: 10px; horizontal-stretch: 1; min-width: 0px; }
         Action {
@@ -353,7 +369,8 @@ component TrackColumns inherits Rectangle {
     in property <bool> selected;
     in property <bool> enabled;
     in property <bool> show-bpm: true;
-    private property <length> fixed-width: root.show-bpm ? 437px : 367px;
+    private property <bool> narrow: root.width < 740px;
+    private property <length> fixed-width: (root.show-bpm ? 437px : 367px) - (root.narrow ? 85px : 0px);
     out property <length> bpm-hit-x: bpm-cell.x;
     out property <length> bpm-hit-width: bpm-cell.width;
     callback favorite-clicked();
@@ -376,7 +393,7 @@ component TrackColumns inherits Rectangle {
         }
     }
     title-cell := Cell { x: 42px; height: parent.height; text: root.track.title; color: root.selected ? Theme.accent : root.heading || !root.track.available ? Theme.muted : Theme.text; width: max(0px, (root.width - root.fixed-width) * 2 / 3); }
-    audio-cell := Cell { x: title-cell.x + title-cell.width + 10px; height: parent.height; text: root.heading ? "AUDIO" : root.track.storage-label; width: 75px; font-size: 9px; }
+    audio-cell := Cell { x: title-cell.x + title-cell.width + (root.narrow ? 0px : 10px); height: parent.height; text: root.heading ? "AUDIO" : root.track.storage-label; width: root.narrow ? 0px : 75px; visible: !root.narrow; font-size: 9px; }
     format-cell := Cell { x: audio-cell.x + audio-cell.width + 10px; height: parent.height; text: root.heading ? "FORMATO" : root.track.format-label; width: 68px; color: root.heading ? Theme.muted : Theme.accent; font-size: 9px; }
     looper-cell := Cell { x: format-cell.x + format-cell.width + 10px; height: parent.height; text: root.track.looper; width: max(0px, (root.width - root.fixed-width) / 3); }
     bpm-cell := Cell { x: looper-cell.x + looper-cell.width + (root.show-bpm ? 10px : 0px); height: parent.height; text: root.track.bpm; color: !root.heading && root.track.bpm != "—" ? #31cfa3 : Theme.muted; width: root.show-bpm ? 60px : 0px; visible: root.show-bpm; horizontal-alignment: right; }
@@ -564,6 +581,12 @@ component AudioPanel inherits Rectangle {
     callback device-changed(int);
     callback apply(int, string, string, string);
     callback test(int, string, string, string);
+    public function sync-labels() {
+        outputs.current-value = root.devices[root.device-index];
+        channels.current-value = root.pairs[root.pair-index];
+        rate.current-value = root.rates[root.rate-index];
+        buffer.current-value = root.buffers[root.buffer-index];
+    }
     VerticalBox {
                                  width: parent.width; height: parent.height;
         padding: 18px; spacing: 10px;
@@ -629,6 +652,9 @@ component MidiPanel inherits Rectangle {
     callback connect(int);
     callback disconnect();
     callback connect-output(int);
+    public function sync-output-label() {
+        outputs.current-value = root.outputs[root.output-index];
+    }
     callback learn(int, int);
     callback cancel-learn();
     callback clear(int, int);
@@ -655,7 +681,7 @@ component MidiPanel inherits Rectangle {
         HorizontalBox {
             padding: 0px; spacing: 8px;
             outputs := ComboBox { model: root.outputs; horizontal-stretch: 1; height: 28px; vertical-stretch: 0; }
-            Action { text: "Aplicar salida"; clicked => { root.connect-output(outputs.current-index); } }
+            Action { text: "Aplicar salida"; enabled: outputs.current-index >= 0 && outputs.current-index < root.outputs.length; clicked => { root.connect-output(outputs.current-index); } }
         }
         HorizontalBox {
             padding: 0px; spacing: 8px;
@@ -771,13 +797,16 @@ component DisplayPanel inherits Rectangle {
     callback apply(string, int, bool, bool, bool);
     VerticalBox {
         width: parent.width; height: parent.height;
-        padding: 18px; spacing: 9px;
-        Text { text: "Preferencias"; color: Theme.text; font-size: 19px; font-weight: 700; }
+        padding: 14px; spacing: 8px; alignment: start;
         Cell { text: "PORTADA AMPLIADA"; color: Theme.accent; font-weight: 700; font-size: 10px; }
         HorizontalBox {
             padding: 0px; spacing: 8px;
             Cell { text: "Inactividad (segundos)"; }
-            LineEdit { width: 90px; text <=> root.idle-seconds; input-type: number; accessible-label: "Tiempo de inactividad en segundos"; }
+            LineEdit {
+                width: 90px; text <=> root.idle-seconds; input-type: number;
+                accessible-label: "Tiempo de inactividad en segundos";
+                accepted => { root.apply(root.idle-seconds, root.waveform-size, root.waveform-hidden, root.show-playlists, root.show-library-bpm); }
+            }
         }
         Cell { text: "0 desactiva la portada ampliada; por defecto, 60 segundos."; font-size: 10px; }
         Cell { text: "FORMA DE ONDA"; color: Theme.accent; font-weight: 700; font-size: 10px; }
@@ -787,11 +816,12 @@ component DisplayPanel inherits Rectangle {
             ComboBox { width: 160px; model: ["Estrecha", "Normal", "Amplia"]; current-index <=> root.waveform-size; enabled: !root.waveform-hidden; }
         }
         CheckBox { text: "Ocultar la forma de onda"; checked <=> root.waveform-hidden; }
+        Cell { text: "BIBLIOTECA"; color: Theme.accent; font-weight: 700; font-size: 10px; }
         CheckBox { text: "Mostrar playlists"; checked <=> root.show-playlists; }
         CheckBox { text: "Mostrar BPM en la biblioteca"; checked <=> root.show-library-bpm; }
         HorizontalBox {
             padding: 0px; spacing: 8px;
-            Cell { text: root.message; }
+            Cell { text: root.message; horizontal-stretch: 1; }
             Action { text: "Guardar"; clicked => { root.apply(root.idle-seconds, root.waveform-size, root.waveform-hidden, root.show-playlists, root.show-library-bpm); } }
         }
     }
@@ -854,6 +884,7 @@ component ShortcutsPanel inherits Rectangle {
         ShortcutRow { keys: "↑ / ↓"; description: "Navegar por colecciones o pistas"; }
         ShortcutRow { keys: "← / → o Intro"; description: "Volver / entrar o reproducir"; }
         ShortcutRow { keys: "Ctrl / ⌘ + F"; description: "Buscar en la biblioteca"; }
+        ShortcutRow { keys: "F"; description: "Añadir / quitar el loop cargado de Favoritas"; }
         ShortcutRow { keys: "Esc"; description: "Cerrar Tablist, limpiar búsqueda o volver"; }
         ShortcutRow { keys: "Clic derecho"; description: "Acciones de pista, looper o Todas las pistas"; }
         ShortcutRow { keys: "F1"; description: "Mostrar esta ayuda"; }
@@ -866,7 +897,7 @@ component ShortcutsPanel inherits Rectangle {
 
 export component PreferencesWindow inherits Window {
     title: "Preferencias";
-    preferred-width: 800px; preferred-height: 700px;
+    preferred-width: 800px; preferred-height: 600px;
     min-width: 680px; min-height: 520px;
     background: Theme.app;
     init => { Palette.color-scheme = ColorScheme.dark; }
@@ -915,6 +946,8 @@ export component PreferencesWindow inherits Window {
     callback midi-export-map();
     callback tab-changed(int);
     public function show-activity(index: int) { midi.show-activity(index); }
+    public function sync-audio-labels() { audio.sync-labels(); }
+    public function sync-midi-label() { midi.sync-output-label(); }
     VerticalBox {
         width: parent.width; height: parent.height;
         padding: 4px; spacing: 4px;
@@ -922,7 +955,7 @@ export component PreferencesWindow inherits Window {
             padding: 4px; spacing: 6px;
             for entry[index] in ["Pantalla", "Audio", "MIDI", "Atajos"]: Action {
                 text: entry; active: root.tab == index;
-                clicked => { root.tab = index; root.tab-changed(index); }
+                clicked => { if root.tab != index { root.tab = index; root.tab-changed(index); } }
             }
         }
         Rectangle {
@@ -970,6 +1003,10 @@ export component AppWindow inherits Window {
     preferred-height: 760px;
     min-width: 880px;
     min-height: 560px;
+    // Keep layout constraints independent of the window's initial size calculation.
+    private property <bool> compact: false;
+    changed height => { root.compact = root.height < 680px; }
+    private property <length> track-row-height: root.compact ? 29px : 33px;
     background: Theme.app;
     in property <int> intro-stage: 0;
     in property <length> intro-header-y: 13px;
@@ -990,8 +1027,6 @@ export component AppWindow inherits Window {
     in-out property <string> collection-label: "Todas las pistas";
     in property <string> library-label: "Selecciona una biblioteca";
     in property <string> current-track: "Selecciona una pista";
-    private property <string> wave-menu-key;
-    private property <float> wave-menu-position;
     private property <string> dragged-track;
     out property <bool> track-dragging: root.dragged-track != "";
     private property <string> drag-candidate;
@@ -1019,9 +1054,6 @@ export component AppWindow inherits Window {
     in property <bool> importing: false;
     in property <bool> import-cancelable: false;
     in-out property <bool> idle-cover-visible: false;
-    in-out property <bool> audio-open: false;
-    in-out property <bool> midi-open: false;
-    in property <[string]> output-devices;
     in property <[string]> midi-inputs;
     in property <string> midi-message: "Conecta una entrada MIDI.";
     in property <bool> loop-enabled: true;
@@ -1066,6 +1098,8 @@ export component AppWindow inherits Window {
     callback reset-practice();
     callback import-files();
     callback import-folder();
+    callback import-mixed();
+    in property <bool> mixed-import-available;
     callback refresh-outputs();
     callback apply-output(int, string, string, string);
     callback test-output(int, string, string, string);
@@ -1083,6 +1117,7 @@ export component AppWindow inherits Window {
     callback show-playlist(int);
     callback show-favorites();
     callback toggle-favorite(string);
+    callback toggle-current-favorite();
     callback move-playlist-track(string, int);
     callback cancel-import();
     callback show-import();
@@ -1213,6 +1248,10 @@ export component AppWindow inherits Window {
                 if !event.repeat { root.toggle-round-guide(); }
                 return accept;
             }
+            if root.loaded && (event.text == "f" || event.text == "F") {
+                if !event.repeat { root.toggle-current-favorite(); }
+                return accept;
+            }
             if event.text == Key.Escape && root.tablist-open {
                 root.tablist-open = false;
                 shortcuts.focus();
@@ -1260,10 +1299,12 @@ export component AppWindow inherits Window {
             tablist-open: root.tablist-open;
             library-label: root.library-label;
             practice-time: root.practice-time;
+            mixed-import-available: root.mixed-import-available;
             choose-library => { root.choose-library(); }
             create-library => { root.create-library(); }
             import-files => { root.import-files(); }
             import-folder => { root.import-folder(); }
+            import-mixed => { root.import-mixed(); }
             reset-practice => { root.reset-practice(); }
             preferences => { root.show-preferences(); }
             audio => { root.show-audio(); }
@@ -1318,12 +1359,19 @@ export component AppWindow inherits Window {
                             Cell { x: 6px; width: parent.width - 12px; height: parent.height; text: root.current-track; }
                         }
                     }
-                    wave-graph := Rectangle {
-                        horizontal-stretch: 1;
-                        clip: true;
-                        background: Theme.app;
-                        border-radius: 4px;
-                        if root.waveform-height > 0 && root.loaded && root.loop-enabled: Rectangle {
+                     wave-graph := Rectangle {
+                         horizontal-stretch: 1;
+                         clip: true;
+                         background: Theme.app;
+                         border-radius: 4px;
+                         property <bool> show-waveform: root.waveform-height > 0;
+                         property <string> menu-track;
+                         property <float> menu-position;
+                         property <bool> menu-on-current-track: root.loaded && self.menu-track != "" && root.active-key == self.menu-track;
+                         function position-at(x: length) -> float {
+                             return 1000 * max(0, min(1, x / max(1px, self.width - 1px)));
+                         }
+                         if self.show-waveform && root.loaded && root.loop-enabled: Rectangle {
                             x: root.loop-start * parent.width / 1000;
                             width: max(0px, (root.loop-end - root.loop-start) * parent.width / 1000);
                             height: parent.height;
@@ -1331,47 +1379,46 @@ export component AppWindow inherits Window {
                             border-color: #4aa3ff60;
                             border-width: 1px;
                         }
-                        Rectangle { visible: root.waveform-height > 0; y: parent.height / 2; width: parent.width; height: 1px; background: Theme.border; }
-                        if root.waveform-height > 0 && root.wave-image.width > 0: Image {
+                         if self.show-waveform: Rectangle { y: parent.height / 2; width: parent.width; height: 1px; background: Theme.border; }
+                         if self.show-waveform && root.wave-image.width > 0: Image {
                             width: parent.width;
                             height: parent.height;
                             image-fit: fill;
                             source: root.wave-image;
                         }
-                        if root.waveform-height > 0 && root.loaded: Rectangle {
-                            x: root.position * (parent.width - 1px) / 1000;
+                         if self.show-waveform && root.loaded: Rectangle {
+                             x: root.position * max(0px, parent.width - 1px) / 1000;
                             width: 1px;
                             height: parent.height;
                             background: #ffffff;
                         }
-                        for cue in root.cue-markers: Rectangle {
-                            visible: root.waveform-height > 0;
-                            x: max(0, min(1, cue.position-ms / max(1, root.track-duration-ms))) * (parent.width - 1px);
+                         for cue in self.show-waveform && root.loaded && root.track-duration-ms > 0 ? root.cue-markers : []: Rectangle {
+                             x: max(0, min(1, cue.position-ms / root.track-duration-ms)) * max(0px, parent.width - 1px);
                             width: 1px; height: parent.height;
                             property <color> marker-color: cue.slot == 1 ? #4aa3ff : cue.slot == 2 ? #4ade80 : cue.slot == 3 ? #fbbf24 : #e879f9;
                             background: self.marker-color;
                             Rectangle {
-                                x: min(0px, wave-touch.width - parent.x - self.width);
-                                y: parent.height - self.height - (cue.slot - 1) * 17px;
-                                width: 24px; height: 16px;
+                                 x: max(0px, min(parent.x, wave-graph.width - self.width)) - parent.x;
+                                 y: max(0px, parent.height - self.height - (cue.slot - 1) * 17px);
+                                 width: min(24px, wave-graph.width); height: 16px;
                                 background: parent.marker-color;
                                 border-radius: 3px;
                                 Text { text: "C" + cue.slot; color: Theme.app; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                             }
                         }
-                        if root.waveform-height > 0 && root.wave-image.width == 0: Text {
+                         if self.show-waveform && root.wave-image.width == 0: Text {
                             width: parent.width; height: parent.height;
                             text: root.loaded ? "Preparando forma de onda…" : "Sin pista cargada"; color: Theme.muted; font-size: 12px;
                             horizontal-alignment: center; vertical-alignment: center;
                         }
                         wave-touch := TouchArea {
-                            enabled: root.loaded && root.waveform-height > 0;
-                            mouse-cursor: crosshair;
-                            clicked => { root.seek-track(1000 * self.mouse-x / self.width); }
+                             enabled: root.loaded && wave-graph.show-waveform && self.width > 1px;
+                             mouse-cursor: crosshair;
+                             clicked => { root.seek-track(wave-graph.position-at(self.mouse-x)); }
                             pointer-event(event) => {
                                 if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
-                                    root.wave-menu-key = root.active-key;
-                                    root.wave-menu-position = max(0, min(1000, 1000 * self.mouse-x / self.width));
+                                     wave-graph.menu-track = root.active-key;
+                                     wave-graph.menu-position = wave-graph.position-at(self.mouse-x);
                                     wave-menu.show();
                                 }
                             }
@@ -1383,11 +1430,13 @@ export component AppWindow inherits Window {
                                 background: Theme.raised; border-color: Theme.border; border-width: 1px; border-radius: 5px;
                                 VerticalBox {
                                     padding: 4px; spacing: 2px;
-                                    Action { text: "Ir a esta posición"; left-aligned: true; enabled: root.active-key == root.wave-menu-key; clicked => { root.seek-track(root.wave-menu-position); wave-menu.close(); } }
-                                    Action { text: "Guardar CUE 2 aquí"; left-aligned: true; enabled: root.cue-editable && root.cue-ready; clicked => { root.set-cue(root.wave-menu-key, 2, root.wave-menu-position); wave-menu.close(); } }
-                                    Action { text: "Guardar CUE 3 aquí"; left-aligned: true; enabled: root.cue-editable && root.cue-ready; clicked => { root.set-cue(root.wave-menu-key, 3, root.wave-menu-position); wave-menu.close(); } }
-                                    Action { text: "Guardar CUE 4 aquí"; left-aligned: true; enabled: root.cue-editable && root.cue-ready; clicked => { root.set-cue(root.wave-menu-key, 4, root.wave-menu-position); wave-menu.close(); } }
-                                    Action { text: "Exportar audio…"; left-aligned: true; clicked => { root.export-track(root.wave-menu-key); wave-menu.close(); } }
+                                     Action { text: "Ir a esta posición"; left-aligned: true; enabled: wave-graph.menu-on-current-track; clicked => { root.seek-track(wave-graph.menu-position); wave-menu.close(); } }
+                                     for slot in [2, 3, 4]: Action {
+                                         text: "Guardar CUE " + slot + " aquí"; left-aligned: true;
+                                         enabled: wave-graph.menu-on-current-track && root.cue-editable && root.cue-ready;
+                                         clicked => { root.set-cue(wave-graph.menu-track, slot, wave-graph.menu-position); wave-menu.close(); }
+                                     }
+                                     Action { text: "Exportar audio…"; left-aligned: true; enabled: wave-graph.menu-on-current-track && !root.importing; clicked => { root.export-track(wave-graph.menu-track); wave-menu.close(); } }
                                 }
                             }
                         }
@@ -1572,7 +1621,7 @@ export component AppWindow inherits Window {
                                     self.viewport-y = clamp(self.viewport-y, -(self.selected * 32px), self.height - (self.selected + 1) * 32px);
                                 }
                             }
-                            height: min(root.playlists.length * 32px, 128px);
+                            height: min(root.playlists.length * 32px, root.compact ? 64px : 128px);
                             horizontal-scrollbar-policy: always-off;
                                 for list[index] in root.playlists: HorizontalBox {
                                     height: 32px;
@@ -1599,7 +1648,7 @@ export component AppWindow inherits Window {
                                     Action { text: "+"; accessible-label: "Añadir pista actual"; enabled: root.loaded && !root.importing; clicked => { root.add-to-playlist(index); } }
                                 }
                         }
-                        Cell { text: "LOOPERS"; font-size: 10px; font-weight: 700; height: 22px; }
+                        Cell { text: "LOOPERS (" + root.loopers.length + ")"; font-size: 10px; font-weight: 700; height: 22px; }
                         ListView {
                             vertical-stretch: 2;
                             property <int> selected: root.keyboard-looper;
@@ -1685,16 +1734,16 @@ export component AppWindow inherits Window {
                                 property <int> selected: root.keyboard-track;
                                 changed selected => {
                                     if self.selected >= 0 {
-                                        self.viewport-y = clamp(self.viewport-y, -(self.selected * 33px), max(-(self.selected * 33px), self.height - (self.selected + 1) * 33px));
+                                        self.viewport-y = clamp(self.viewport-y, -(self.selected * root.track-row-height), max(-(self.selected * root.track-row-height), self.height - (self.selected + 1) * root.track-row-height));
                                     }
                                 }
                                 changed reveal-index => {
                                     if self.reveal-index >= 0 {
-                                        self.viewport-y = min(0px, max(self.height - self.viewport-height, -self.reveal-index * 33px));
+                                        self.viewport-y = min(0px, max(self.height - self.viewport-height, -self.reveal-index * root.track-row-height));
                                     }
                                 }
                                     for track[index] in root.tracks: Rectangle {
-                                        height: 33px;
+                                        height: root.track-row-height;
                                         width: parent.width;
                                         accessible-role: button;
                                         accessible-label: track.title;
@@ -1767,7 +1816,7 @@ export component AppWindow inherits Window {
                         }
                         Rectangle {
                             height: 26px; background: Theme.raised;
-                            Cell { x: 8px; width: parent.width - 16px; height: parent.height; text: root.collection-label + " · " + root.track-count + " pistas   " + root.message; font-size: 11px; }
+                            Cell { x: 8px; width: parent.width - 16px; height: parent.height; text: root.collection-label + " · " + root.track-count + (root.track-count == 1 ? " pista   " : " pistas   ") + root.message; font-size: 11px; }
                         }
                     }
                     if root.tablist-open: VerticalBox {

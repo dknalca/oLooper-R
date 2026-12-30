@@ -410,7 +410,7 @@ fn rodio_resamples_stereo_before_cpals_multichannel_mapping() {
                     });
                     sink.play();
 
-                    let mut rendered = vec![0.0f32; output_channels as usize * 256];
+                    let mut rendered = vec![1.0f32; output_channels as usize * 256 + 1];
                     render_routed_output(
                         &mut rendered,
                         output_channels,
@@ -418,6 +418,7 @@ fn rodio_resamples_stereo_before_cpals_multichannel_mapping() {
                         &mut stream,
                         &OutputMeter::default(),
                     );
+                    assert_eq!(rendered.last(), Some(&0.0));
                     for (frame_index, frame) in
                         rendered.chunks_exact(output_channels as usize).enumerate()
                     {
@@ -526,6 +527,32 @@ fn loop_region_repeats_exact_boundary_frames() {
     let mut src = LoopRegion::new(buf, 2, 2, 7, true, cursor());
     let got: Vec<i16> = src.by_ref().take(15).collect();
     assert_eq!(got, vec![0, 3, 5, 2, 0, 0, 3, 5, 2, 0, 0, 3, 5, 2, 0]);
+}
+
+#[test]
+fn stereo_loop_preserves_exact_samples_and_interpolates_across_the_wrap() {
+    let buffer = Arc::new(LoopBuffer {
+        samples: vec![i16::MIN, i16::MAX, 0, 100],
+        channels: 2,
+        rate: 1000,
+    });
+    let speed = Arc::new(AtomicU32::new(0.5f32.to_bits()));
+    let source = LoopRegion::new(buffer, 0, 0, 2, true, cursor()).with_speed_control(speed);
+    assert_eq!(
+        source.take(10).collect::<Vec<_>>(),
+        [
+            i16::MIN,
+            i16::MAX,
+            -16384,
+            16434,
+            0,
+            100,
+            -16384,
+            16434,
+            i16::MIN,
+            i16::MAX
+        ]
+    );
 }
 
 #[test]

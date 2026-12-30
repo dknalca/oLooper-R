@@ -292,7 +292,20 @@ fn playlists_store_ordered_track_references_without_copying_or_reassigning_track
         .remove_track_from_playlist(playlist.id, second_id)
         .unwrap());
     assert_eq!(lib.list_playlists().unwrap()[0].track_ids, vec![first_id]);
+    let remaining_position: i64 = lib
+        .conn
+        .query_row(
+            "SELECT position FROM playlist_tracks WHERE playlist_id=?1 AND track_id=?2",
+            rusqlite::params![playlist.id, first_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_position, 1);
     assert!(lib.add_track_to_playlist(playlist.id, second_id).unwrap());
+    assert_eq!(
+        lib.list_playlists().unwrap()[0].track_ids,
+        vec![first_id, second_id]
+    );
     assert!(lib.remove_track(second_id).unwrap());
     assert!(first_path.is_file());
     assert!(!second_path.exists());
@@ -2857,6 +2870,37 @@ fn rollback_preserves_a_destination_created_after_quarantine() {
     lib.restore_quarantined(&staged).unwrap();
     assert_eq!(std::fs::read(&original).unwrap(), b"managed audio");
     assert_eq!(std::fs::read(saved).unwrap(), b"new user file");
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_rejects_a_symlinked_manifest_and_keeps_staged_files() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let lib = Library::open(root.path()).unwrap();
+    let original = root.path().join("Custom Loops/track.wav");
+    std::fs::write(&original, b"managed audio").unwrap();
+    let staged = lib
+        .quarantine_files(std::slice::from_ref(&original))
+        .unwrap()
+        .unwrap();
+    let manifest = staged.directory.join("manifest.json");
+    let external = outside.path().join("manifest.json");
+    let manifest_data = std::fs::read(&manifest).unwrap();
+    std::fs::write(&external, &manifest_data).unwrap();
+    std::fs::remove_file(&manifest).unwrap();
+    std::os::unix::fs::symlink(&external, &manifest).unwrap();
+    drop(lib);
+
+    let result = Library::open(root.path());
+    assert!(matches!(result, Err(error) if error.contains("cannot read recovery manifest")));
+    assert_eq!(
+        std::fs::read(staged.directory.join("asset-0")).unwrap(),
+        b"managed audio"
+    );
+    assert_eq!(std::fs::read(&external).unwrap(), manifest_data);
+    assert!(manifest.is_symlink());
+    assert!(!original.exists());
 }
 
 #[cfg(unix)]

@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 const MAX_ENTRIES: usize = 100_000;
 const MAX_LOOPERS: usize = 10_000;
@@ -11,20 +14,41 @@ pub fn scan(root: &Path) -> Result<Vec<String>, String> {
 /// Discover files with cooperative cancellation, without returning partial results.
 pub fn scan_checked(
     root: &Path,
+    check: impl FnMut() -> Result<(), String>,
+) -> Result<Vec<String>, String> {
+    scan_folders_checked(&[root.to_path_buf()], check)
+}
+
+/// All selected folders share the same traversal limits.
+pub fn scan_folders_checked(
+    roots: &[PathBuf],
     mut check: impl FnMut() -> Result<(), String>,
 ) -> Result<Vec<String>, String> {
-    check()?;
-    let root = root
-        .canonicalize()
-        .map_err(|error| format!("Cannot open folder: {error}"))?;
-    if !root.is_dir() {
-        return Err("Choose a folder to import".to_string());
+    if roots.len() > MAX_LOOPERS {
+        return Err("Too many folders selected".into());
     }
-    let mut pending: Vec<PathBuf> = vec![root];
+    let mut pending = Vec::new();
+    for root in roots {
+        check()?;
+        if !root
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return Err(format!("Choose a folder to import: {}", root.display()));
+        }
+        pending.push(
+            root.canonicalize()
+                .map_err(|error| format!("Cannot open folder: {error}"))?,
+        );
+    }
+    let mut directories = HashSet::new();
     let mut files = Vec::new();
     let mut visited = 0;
     while let Some(directory) = pending.pop() {
         check()?;
+        if !directories.insert(directory.clone()) {
+            continue;
+        }
         for entry in std::fs::read_dir(&directory)
             .map_err(|error| format!("Cannot read {}: {error}", directory.display()))?
         {

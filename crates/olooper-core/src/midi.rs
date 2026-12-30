@@ -51,13 +51,13 @@ enum ParsedMidiMessage {
 }
 
 fn parse_message(input: &MidiInputInfo, bytes: &[u8]) -> Option<ParsedMidiMessage> {
-    if bytes.len() < 3 {
+    if bytes.len() < 3 || bytes[1] > 127 || bytes[2] > 127 {
         return None;
     }
     let status = bytes[0] & 0xf0;
     let channel = (bytes[0] & 0x0f) + 1;
-    let number = bytes[1] & 0x7f;
-    let value = bytes[2] & 0x7f;
+    let number = bytes[1];
+    let value = bytes[2];
     let kind = match status {
         // Note On with velocity zero is a MIDI Note Off.
         0x90 if value > 0 => MidiMessageKind::Note,
@@ -222,7 +222,13 @@ impl MidiManager {
     }
 
     pub fn connect_output(&mut self, output_id: &str) -> Result<MidiOutputInfo, String> {
-        self.disconnect_output();
+        if let Some(info) = self
+            .connected_output
+            .as_ref()
+            .filter(|info| info.id == output_id)
+        {
+            return Ok(info.clone());
+        }
         let output = MidiOutput::new("oLooper MIDI output")
             .map_err(|error| format!("cannot initialize MIDI output: {error}"))?;
         let (port, info) = outputs_with_info(&output)?
@@ -234,6 +240,7 @@ impl MidiManager {
         let connection = output
             .connect(&port, "olooper-midi-feedback")
             .map_err(|error| format!("cannot connect MIDI output: {error}"))?;
+        self.disconnect_output();
         self.output = Some(connection);
         self.connected_output = Some(info.clone());
         Ok(info)
@@ -440,5 +447,7 @@ mod tests {
         let input = test_input();
         assert!(parse_message(&input, &[0x90, 60]).is_none());
         assert!(parse_message(&input, &[0xe0, 0, 64]).is_none());
+        assert!(parse_message(&input, &[0x90, 0xbc, 64]).is_none());
+        assert!(parse_message(&input, &[0xb0, 7, 0xff]).is_none());
     }
 }

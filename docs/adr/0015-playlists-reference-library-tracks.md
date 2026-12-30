@@ -1,5 +1,10 @@
 # ADR 0015 — Playlists reference library tracks
 
+Position values are internal ordering keys and may contain gaps after removal.
+Append and reorder operations reserve the SQLite write transaction before
+reading the current playlist, so concurrent writes cannot invalidate that read
+snapshot during a read-to-write upgrade.
+
 - Status: accepted
 - Date: 2026-10-06
 

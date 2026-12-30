@@ -25,7 +25,10 @@ fn decode_buffer(data: Vec<u8>) -> Result<LoopBuffer, String> {
     // Rodio's MP4 adapter can panic on initialization seeks, so use
     // Symphonia directly for ISO BMFF.
     if data.get(4..8) == Some(b"ftyp") {
-        return decode_isomp4(data).map(trim_aac_edge_silence);
+        return decode_packets(data, "m4a");
+    }
+    if data.starts_with(b"FORM") && matches!(data.get(8..12), Some(b"AIFF" | b"AIFC")) {
+        return decode_packets(data, "aiff");
     }
     decode_owned(data)
 }
@@ -80,7 +83,7 @@ pub fn trim_aac_edge_silence(mut buffer: LoopBuffer) -> LoopBuffer {
     buffer
 }
 
-fn decode_isomp4(data: Vec<u8>) -> Result<LoopBuffer, String> {
+fn decode_packets(data: Vec<u8>, extension: &str) -> Result<LoopBuffer, String> {
     use symphonia::core::{
         audio::SampleBuffer, codecs::DecoderOptions, errors::Error as SymphoniaError,
         formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
@@ -88,38 +91,50 @@ fn decode_isomp4(data: Vec<u8>) -> Result<LoopBuffer, String> {
 
     let source = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
     let mut hint = Hint::new();
-    hint.with_extension("m4a");
+    hint.with_extension(extension);
     let format_options = FormatOptions {
         enable_gapless: true,
         ..FormatOptions::default()
     };
     let mut probed = symphonia::default::get_probe()
         .format(&hint, source, &format_options, &MetadataOptions::default())
-        .map_err(|error| format!("cannot inspect M4A audio: {error}"))?;
+        .map_err(|error| format!("cannot inspect {extension} audio: {error}"))?;
+    let codecs = symphonia::default::get_codecs();
     let track = probed
         .format
-        .default_track()
-        .ok_or_else(|| "M4A audio has no default track".to_string())?;
+        .tracks()
+        .iter()
+        .find(|track| codecs.get_codec(track.codec_params.codec).is_some())
+        .ok_or_else(|| format!("{extension} has no supported audio track"))?;
+    let is_aac = track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_AAC;
     let track_id = track.id;
-    let mut decoder = symphonia::default::get_codecs()
+    let mut decoder = codecs
         .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|error| format!("cannot initialize M4A decoder: {error}"))?;
+        .map_err(|error| format!("cannot initialize {extension} decoder: {error}"))?;
 
     let mut samples = Vec::new();
+    let mut scratch: Option<SampleBuffer<i16>> = None;
     let (mut channels, mut rate) = (0u16, 0u32);
     loop {
         crate::check_cancelled()?;
         let packet = match probed.format.next_packet() {
             Ok(packet) => packet,
-            Err(SymphoniaError::IoError(_)) => break,
-            Err(error) => return Err(format!("cannot read M4A packet: {error}")),
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break
+            }
+            Err(error) => return Err(format!("cannot read {extension} packet: {error}")),
         };
         if packet.track_id() != track_id {
             continue;
         }
         let decoded = decoder
             .decode(&packet)
-            .map_err(|error| format!("cannot decode M4A packet: {error}"))?;
+            .map_err(|error| format!("cannot decode {extension} packet: {error}"))?;
+        if rate != 0
+            && (decoded.spec().rate != rate || decoded.spec().channels.count() != channels as usize)
+        {
+            return Err("audio layout changed during decoding".into());
+        }
         channels = decoded.spec().channels.count() as u16;
         rate = decoded.spec().rate;
         if channels == 0
@@ -134,7 +149,17 @@ fn decode_isomp4(data: Vec<u8>) -> Result<LoopBuffer, String> {
         {
             return Err("decoded audio layout exceeds the resource limit".into());
         }
-        let mut interleaved = SampleBuffer::<i16>::new(decoded.capacity() as u64, *decoded.spec());
+        let needed = decoded.frames() * channels as usize;
+        if scratch
+            .as_ref()
+            .is_none_or(|buffer| buffer.capacity() < needed)
+        {
+            scratch = Some(SampleBuffer::new(
+                decoded.capacity() as u64,
+                *decoded.spec(),
+            ));
+        }
+        let interleaved = scratch.as_mut().expect("scratch allocated for this packet");
         interleaved.copy_interleaved_ref(decoded);
         let decoded_samples = interleaved.samples();
         let channels = channels.max(1) as usize;
@@ -158,7 +183,9 @@ fn decode_isomp4(data: Vec<u8>) -> Result<LoopBuffer, String> {
         samples.extend_from_slice(&decoded_samples[start_sample..end_sample]);
     }
     if samples.is_empty() || channels == 0 || rate == 0 {
-        return Err("M4A stream contains no decodable audio frames".to_string());
+        return Err(format!(
+            "{extension} stream contains no decodable audio frames"
+        ));
     }
     let buffer = LoopBuffer {
         samples,
@@ -171,7 +198,11 @@ fn decode_isomp4(data: Vec<u8>) -> Result<LoopBuffer, String> {
             buffer.duration_ms() / 60_000
         ));
     }
-    Ok(buffer)
+    Ok(if is_aac {
+        trim_aac_edge_silence(buffer)
+    } else {
+        buffer
+    })
 }
 
 fn decode_owned(data: Vec<u8>) -> Result<LoopBuffer, String> {
@@ -250,6 +281,42 @@ mod tests {
         assert_eq!(borrowed.samples, owned.samples);
         assert_eq!(owned.channels, 1);
         assert_eq!(owned.rate, 44100);
+    }
+
+    #[test]
+    fn aiff_preserves_pcm_and_quiet_edges() {
+        let mut bytes = b"FORM\0\0\0\x36AIFFCOMM\0\0\0\x12\0\x01\0\0\0\x04\0\x10\x40\x0e\xac\x44\0\0\0\0\0\0SSND\0\0\0\x10\0\0\0\0\0\0\0\0".to_vec();
+        let pcm = [0i16, -1000, 1000, 0];
+        for sample in pcm {
+            bytes.extend_from_slice(&sample.to_be_bytes());
+        }
+        let decoded = decode_bytes(&bytes).unwrap();
+        assert_eq!((decoded.rate, decoded.channels), (44100, 1));
+        assert_eq!(decoded.samples, pcm);
+        assert!(decode_bytes(&bytes[..22]).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_lossless_round_trip_preserves_multiple_packets() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("test.wav");
+        let output = temp.path().join("test.m4a");
+        let mut bytes = wav();
+        let samples = bytes.split_off(44).repeat(3000);
+        bytes[4..8].copy_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+        bytes[40..44].copy_from_slice(&(samples.len() as u32).to_le_bytes());
+        bytes.extend(samples);
+        std::fs::write(&input, &bytes).unwrap();
+        assert!(std::process::Command::new("/usr/bin/afconvert")
+            .args(["-f", "m4af", "-d", "alac"])
+            .arg(input)
+            .arg(&output)
+            .status()
+            .unwrap()
+            .success());
+        let decoded = decode_owned_bytes(std::fs::read(output).unwrap()).unwrap();
+        assert_eq!(decoded.samples, decode_bytes(&bytes).unwrap().samples);
     }
 
     #[test]

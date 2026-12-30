@@ -34,7 +34,16 @@ La ventana MIDI permite aprender hasta dos mensajes distintos por acción para l
 cargo test --locked --manifest-path crates/olooper-tablist-wry/Cargo.toml
 ```
 
-«Importar archivos» admite SWF/EXE y audio personalizado; «Carpeta…» busca recursivamente SWF/EXE sin seguir enlaces simbólicos. Al elegir contenedores se pregunta si extraer audio y si copiar las fuentes; cancelar cualquiera de los diálogos cancela el lote. Las opciones se aplican a todos los contenedores. Si eliges no extraer ni copiar, se reproduce desde el SWF/EXE original sin ejecutarlo: mantén el archivo en su sitio. El audio personalizado sigue el flujo de copia administrada. Las pistas ya extraídas se conservan.
+La barra tiene un botón «Importar». En macOS selecciona archivos y carpetas en
+el mismo diálogo; en otros sistemas el botón ofrece ambos selectores. Los
+archivos individuales admiten SWF/EXE y audio personalizado; las carpetas se
+buscan recursivamente para SWF/EXE sin seguir enlaces simbólicos y comparten
+los límites de búsqueda. Al elegir contenedores se pregunta si extraer audio
+y si copiar las fuentes; cancelar cualquiera de los diálogos cancela el lote.
+Las opciones se aplican a todos los contenedores. Si eliges no extraer ni copiar,
+se reproduce desde el SWF/EXE original sin ejecutarlo: mantén el archivo en su
+sitio. El audio personalizado sigue el flujo de copia administrada. Las pistas
+ya extraídas se conservan.
 
 La vista «Tablist» conserva la barra lateral y el reproductor visibles. Presenta título, ruta, artistas o etiquetas, número de loops y fecha; permite buscar, navegar por páginas, descargar un resultado, elegir un looper aleatorio no descargado de todo el catálogo o pegar un enlace. La selección aleatoria compara el número de pistas importadas con el catálogo, como la interfaz anterior. La fila muestra «Descargado» cuando el catálogo declara un número positivo de loops y la biblioteca contiene al menos ese número de pistas del mismo looper; una importación parcial sigue permitiendo descargar. El auxiliar solo obtiene datos de red; la importación se realiza en el proceso Slint que ya tiene abierta la biblioteca, conservando el bloqueo entre procesos. Las descargas pasan por la importación administrada habitual y ocupan espacio en la biblioteca.
 

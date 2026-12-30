@@ -224,9 +224,14 @@ impl Iterator for LoopRegion {
         let fraction = (self.position - frame as f64) as f32;
         let sample_index = frame * ch + self.output_channel;
         let next_index = next_frame * ch + self.output_channel;
-        let first = *self.buf.samples.get(sample_index)? as f32;
-        let second = *self.buf.samples.get(next_index)? as f32;
-        let mut sample = (first + (second - first) * fraction).round() as i16;
+        let first = *self.buf.samples.get(sample_index)?;
+        let second = *self.buf.samples.get(next_index)?;
+        let mut sample = if fraction == 0.0 {
+            first
+        } else {
+            let first = first as f32;
+            (first + (second as f32 - first) * fraction).round() as i16
+        };
         if let Some(guide) = &mut self.round_guide {
             if self.output_channel == 0 {
                 let speed = f32::from_bits(self.speed_control.load(Ordering::Relaxed));
@@ -321,11 +326,15 @@ fn map_stereo_frame<T: cpal::Sample + FromSample<f32>>(
     left: f32,
     right: f32,
 ) {
-    frame.fill(T::from_sample(0.0));
     let left_channel = first_channel as usize;
-    if left_channel + 1 < frame.len() {
+    let pair_end = left_channel + 2;
+    if pair_end <= frame.len() {
+        frame[..left_channel].fill(T::from_sample(0.0));
+        frame[pair_end..].fill(T::from_sample(0.0));
         frame[left_channel] = T::from_sample(left);
         frame[left_channel + 1] = T::from_sample(right);
+    } else {
+        frame.fill(T::from_sample(0.0));
     }
 }
 
@@ -336,19 +345,22 @@ fn render_routed_output<T: cpal::Sample + FromSample<f32>>(
     source: &mut rodio::dynamic_mixer::DynamicMixer<f32>,
     output_meter: &OutputMeter,
 ) {
-    let mut left_peak = 0u16;
-    let mut right_peak = 0u16;
+    let mut left_peak = 0.0f32;
+    let mut right_peak = 0.0f32;
     let channels = channels as usize;
     let mut frames = output.chunks_exact_mut(channels);
     for frame in &mut frames {
         let left = source.next().unwrap_or(0.0);
         let right = source.next().unwrap_or(0.0);
         map_stereo_frame(frame, first_channel, left, right);
-        left_peak = left_peak.max((left.abs().min(1.0) * i16::MAX as f32) as u16);
-        right_peak = right_peak.max((right.abs().min(1.0) * i16::MAX as f32) as u16);
+        left_peak = left_peak.max(left.abs().min(1.0));
+        right_peak = right_peak.max(right.abs().min(1.0));
     }
     frames.into_remainder().fill(T::from_sample(0.0));
-    output_meter.publish(left_peak, right_peak);
+    output_meter.publish(
+        (left_peak * i16::MAX as f32) as u16,
+        (right_peak * i16::MAX as f32) as u16,
+    );
 }
 
 /// Rodio's Sink queue starts with an empty *mono* source. If that changing

@@ -11,6 +11,10 @@
 
 El prototipo ofrece preferencias de pantalla independientes del catálogo: portada ampliada tras 60 segundos por defecto, con duración configurable o desactivación, y altura de la onda configurable u oculta. Deben persistir al reiniciar, validar sus límites y conservar el acceso a título, BPM y Pitch cuando se oculta la onda.
 
+La forma de onda oculta no dibuja marcadores CUE. El clic directo y el menú
+contextual usan la misma posición acotada; si cambia la pista activa, el menú
+anterior no puede buscar, guardar un CUE ni exportar audio.
+
 El ajuste manual de BPM debe ofrecer una sugerencia calculada para el audio completo como loop cerrado 4/4, sin guardar automáticamente, y permitir corregir la octava mediante ×2 y ÷2. El guardado explícito usa el catálogo de la biblioteca seleccionada; las respuestas tardías de análisis de otra biblioteca o pista no deben aplicarse al diálogo actual.
 
 Al eliminar un looper de Tablist, tras confirmación se eliminan sus archivos gestionados y su catálogo; nunca se eliminan fuentes originales externas. La pantalla de audio distingue la frecuencia del flujo abierto y el búfer solicitado de un tamaño predeterminado que el backend no puede consultar. Los atajos no deben impedir editar texto, y el transporte debe conservarse accesible desde Tablist.
@@ -40,6 +44,8 @@ El contador Random muestra el tiempo al final de bucle elegido, mientras Prácti
 
 Las opciones de Pantalla, Audio, MIDI y Atajos comparten una ventana de
 Preferencias con pestañas; los accesos del menú abren la pestaña correspondiente.
+Al aplicar o actualizar los dispositivos, los selectores de Audio y MIDI
+muestran la salida aplicada, o indican que la salida guardada no está disponible.
 La búsqueda local mantiene un índice de textos e identificadores por catálogo
 para evitar normalizar todas las pistas en cada consulta.
 

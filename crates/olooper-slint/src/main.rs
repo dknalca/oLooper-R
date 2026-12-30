@@ -14,6 +14,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, Vec
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc, Arc,
@@ -23,6 +24,8 @@ use std::{
 
 slint::include_modules!();
 mod bpm_batch;
+#[cfg(target_os = "macos")]
+mod mac_import;
 #[cfg(target_os = "macos")]
 mod mac_preferences;
 mod midi;
@@ -163,23 +166,67 @@ fn audio_capabilities(
     (pairs, rates, buffers)
 }
 
+#[derive(Default)]
+struct OutputChoices {
+    devices: Rc<VecModel<SharedString>>,
+    pairs: Rc<VecModel<SharedString>>,
+    rates: Rc<VecModel<SharedString>>,
+    buffers: Rc<VecModel<SharedString>>,
+    midi: Rc<VecModel<SharedString>>,
+}
+
+impl OutputChoices {
+    fn attach(window: &PreferencesWindow) -> Self {
+        let choices = Self::default();
+        // Slint resets ComboBox selection when its model is replaced.
+        window.set_devices(choices.devices.clone().into());
+        window.set_pairs(choices.pairs.clone().into());
+        window.set_rates(choices.rates.clone().into());
+        window.set_buffers(choices.buffers.clone().into());
+        window.set_outputs(choices.midi.clone().into());
+        choices
+    }
+
+    fn set_audio_options(&self, pairs: Vec<String>, rates: Vec<String>, buffers: Vec<String>) {
+        for (model, items) in [
+            (&self.pairs, pairs),
+            (&self.rates, rates),
+            (&self.buffers, buffers),
+        ] {
+            model.set_vec(
+                items
+                    .into_iter()
+                    .map(SharedString::from)
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+}
+
 fn show_output_selection(
     window: &PreferencesWindow,
+    choices: &OutputChoices,
     devices: &[player::AudioOutputDevice],
     selection: &player::OutputSelection,
 ) {
-    let index = selection
+    let device_index = selection
         .device_name
         .as_ref()
-        .and_then(|name| devices.iter().position(|device| &device.name == name))
-        .map_or(0, |i| i + 1);
-    if selection.device_name.is_some() && index == 0 {
-        window.set_audio_message(
-            "La salida guardada no está disponible; se muestra la predeterminada.".into(),
-        );
-    }
+        .and_then(|name| devices.iter().position(|device| &device.name == name));
+    let mut labels = vec!["Predeterminada del sistema".into()];
+    labels.extend(devices.iter().map(|device| {
+        SharedString::from(format!("{} ({} canales)", device.name, device.channels))
+    }));
+    let index = match (&selection.device_name, device_index) {
+        (_, Some(index)) => index + 1,
+        (Some(name), None) => {
+            labels.push(format!("{name} (no disponible)").into());
+            labels.len() - 1
+        }
+        (None, None) => 0,
+    };
+    choices.devices.set_vec(labels);
     window.set_device_index(index as i32);
-    window.invoke_audio_device_changed(index as i32);
     let (pairs, mut rates, mut buffers) = audio_capabilities(devices, index as i32);
     for (items, value) in [
         (&mut rates, selection.sample_rate),
@@ -192,24 +239,14 @@ fn show_output_selection(
             }
         }
     }
-    let model = |items: &[String]| {
-        ModelRc::new(VecModel::from(
-            items
-                .iter()
-                .cloned()
-                .map(SharedString::from)
-                .collect::<Vec<_>>(),
-        ))
-    };
-    window.set_rates(model(&rates));
-    window.set_buffers(model(&buffers));
     let find = |items: &[String], target: String| {
         items.iter().position(|s| s == &target).unwrap_or(0) as i32
     };
-    window.set_pair_index(find(
-        &pairs,
-        (u32::from(selection.first_channel) + 1).to_string(),
-    ));
+    window.set_pair_index(if pairs.is_empty() {
+        -1
+    } else {
+        find(&pairs, (u32::from(selection.first_channel) + 1).to_string())
+    });
     window.set_rate_index(find(
         &rates,
         selection
@@ -222,6 +259,8 @@ fn show_output_selection(
             .buffer_frames
             .map_or_else(|| "Sistema".into(), |n| n.to_string()),
     ));
+    choices.set_audio_options(pairs, rates, buffers);
+    window.invoke_sync_audio_labels();
 }
 
 /// Match the React scheduler: choose the future loop end closest to the
@@ -281,7 +320,6 @@ enum Command {
     Create(PathBuf),
     ImportConfigured(Vec<PathBuf>, bool, bool),
     ImportDropped(PathBuf, Vec<PathBuf>),
-    ImportFolder(PathBuf, bool, bool),
     ImportTablist(String),
     ImportRandomTablist,
     CancelImport,
@@ -341,8 +379,8 @@ enum Update {
     Loopers(u64, Vec<LooperData>),
     LooperCover(u64, usize, image::RgbImage),
     OutputDevices(Vec<player::AudioOutputDevice>),
-    OutputApplied(player::OutputSelection),
-    AudioMessage(String),
+    OutputApplied(player::OutputSelection, &'static str),
+    OutputRejected(String),
     MidiInputs(Vec<olooper_core::midi::MidiInputInfo>),
     MidiOutputs(
         Vec<olooper_core::midi::MidiOutputInfo>,
@@ -1257,7 +1295,6 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                         }
                         Command::ImportConfigured(..)
                         | Command::ImportDropped(..)
-                        | Command::ImportFolder(..)
                         | Command::ImportTablist(_)
                         | Command::ImportRandomTablist => {
                             if opening {
@@ -1297,41 +1334,34 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                                         let (paths, extract_audio, copy_source) = match command {
                                             Command::ImportDropped(_, paths) => (paths, false, false),
                                             Command::ImportConfigured(paths, extract, copy) => {
-                                                (paths, extract, copy)
-                                            }
-                                            Command::ImportFolder(path, extract, copy) => {
-                                                let _ = tx.send(Update::ImportActivity(
-                                                    "Buscando loopers en la carpeta".into(),
-                                                    path.display().to_string(),
-                                                    0,
-                                                    0,
-                                                ));
-                                                match olooper_core::import_folder::scan_checked(
-                                                    &path,
-                                                    olooper_core::cancellation::check_cancelled,
-                                                ) {
-                                                    Ok(paths) if !paths.is_empty() => (
-                                                        paths
-                                                            .into_iter()
-                                                            .map(PathBuf::from)
-                                                            .collect(),
-                                                        extract,
-                                                        copy,
-                                                    ),
-                                                    Ok(_) => {
-                                                        import_entry(&tx, &path.display().to_string(), "La carpeta no contiene archivos SWF/EXE.", true);
-                                                        let _ = done.send(Err(
-                                                    "La carpeta no contiene archivos SWF/EXE."
-                                                        .into(),
-                                                ));
+                                                let (folders, mut files): (Vec<_>, Vec<_>) =
+                                                    paths.into_iter().partition(|path| is_import_folder(path));
+                                                if let Some(first) = folders.first() {
+                                                    let folder = first.display().to_string();
+                                                    let _ = tx.send(Update::ImportActivity(
+                                                        "Buscando loopers en las carpetas".into(),
+                                                        folder.clone(), 0, 0,
+                                                    ));
+                                                    match olooper_core::import_folder::scan_folders_checked(
+                                                        &folders, olooper_core::cancellation::check_cancelled,
+                                                    ) {
+                                                        Ok(paths) => files.extend(paths.into_iter().map(PathBuf::from)),
+                                                        Err(error) => {
+                                                            import_error(&tx, &folder, &error);
+                                                            let _ = done.send(Err(error));
+                                                            return;
+                                                        }
+                                                    }
+                                                    if files.is_empty() {
+                                                        let message = "Las carpetas no contienen archivos SWF/EXE.";
+                                                        import_entry(&tx, &folder, message, true);
+                                                        let _ = done.send(Err(message.into()));
                                                         return;
                                                     }
-                                                    Err(error) => {
-                                                        import_error(&tx, &path.display().to_string(), &error);
-                                                        let _ = done.send(Err(error));
-                                                        return;
-                                                    }
+                                                    let mut unique = HashSet::new();
+                                                    files.retain(|file| unique.insert(file.clone()));
                                                 }
+                                                (files, extract, copy)
                                             }
                                             Command::ImportTablist(url) => {
                                                 let result =
@@ -1399,8 +1429,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                                             {
                                                 "swf" => ImportKind::Swf,
                                                 "exe" => ImportKind::Exe,
-                                                "wav" | "mp3" | "aif" | "aiff" | "m4a" | "aac"
-                                                | "flac" | "ogg" => ImportKind::Custom,
+                                                ext if AUDIO_EXTENSIONS.contains(&ext) => ImportKind::Custom,
                                                  _ => {
                                                      import_entry(&tx, &item, "Formato no admitido.", true);
                                                     summaries.push(format!(
@@ -2056,8 +2085,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                                 return Err("Escribe un nombre para la playlist".into());
                             }
                             let library = library.as_ref().ok_or("Biblioteca no seleccionada")?;
-                            library.create_playlist(name)?;
-                            playlists = library.list_playlists()?;
+                            playlists.push(library.create_playlist(name)?);
                             let _ = tx.send(Update::Playlists(
                                 playlists.iter().map(|p| p.name.clone()).collect(),
                             ));
@@ -2069,11 +2097,21 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             let name = playlist.name.clone();
                             let library = library.as_ref().ok_or("Biblioteca no seleccionada")?;
                             let added = library.add_track_to_playlist(playlist.id, id)?;
-                            playlists = library.list_playlists()?;
-                            visible =
-                                filter.matching_indices(&tracks, &query, &collection, &playlists);
-                            lookahead.random = None;
-                            let _ = tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
+                            if added {
+                                playlists[index].track_ids.push(id);
+                                if matches!(collection, Collection::Playlist(active) if active == index)
+                                {
+                                    visible = filter.matching_indices(
+                                        &tracks,
+                                        &query,
+                                        &collection,
+                                        &playlists,
+                                    );
+                                    lookahead.random = None;
+                                    let _ =
+                                        tx.send(Update::Tracks(visible_labels(&tracks, &visible)));
+                                }
+                            }
                             let _ = tx.send(Update::Message(if added {
                                 format!("Pista añadida a «{name}».")
                             } else {
@@ -2122,8 +2160,14 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             }
                         }
                         Command::SetOutput(selection) => {
-                            engine.set_output(selection.clone())?;
-                            let _ = tx.send(Update::OutputApplied(selection.clone()));
+                            if let Err(error) = engine.set_output(selection.clone()) {
+                                let _ = tx.send(Update::OutputRejected(error));
+                                return Ok(());
+                            }
+                            let _ = tx.send(Update::OutputApplied(
+                                selection.clone(),
+                                "Salida de audio actualizada.",
+                            ));
                             if let Some(path) = settings::directory().map(|p| p.join("audio.json"))
                             {
                                 if let Err(error) =
@@ -2137,9 +2181,10 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                             let _ = tx.send(Update::Message("Salida de audio actualizada.".into()));
                         }
                         Command::TestOutput(selection) => {
-                            engine.test_output(selection)?;
-                            let _ = tx.send(Update::AudioMessage(
-                                "Prueba de salida L/R iniciada.".into(),
+                            engine.test_output(selection.clone())?;
+                            let _ = tx.send(Update::OutputApplied(
+                                selection,
+                                "Prueba de salida L/R iniciada.",
                             ));
                         }
                         Command::Pause => {
@@ -2498,7 +2543,10 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Update>) {
                         .position(|&i| Some(tracks[i].id) == selected_id);
                     let next = (!visible.is_empty())
                         .then(|| &tracks[visible[adjacent_track_index(current, visible.len(), 1)]]);
-                    for track in next.into_iter().chain(random.map(|(track, _)| track)) {
+                    let alternate = random
+                        .map(|(track, _)| track)
+                        .filter(|track| Some(track.id) != next.map(|next| next.id));
+                    for track in next.into_iter().chain(alternate) {
                         if track.exists && Some(track.id) != selected_id {
                             if let Ok(request) = lib.playback_request(track.id) {
                                 let _ = engine.prefetch(request);
@@ -2540,6 +2588,15 @@ fn time(ms: u64) -> String {
 
 fn remaining_track_time(position_ms: u64, duration_ms: u64) -> String {
     time((duration_ms / 1000).saturating_sub(position_ms / 1000) * 1000)
+}
+
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "wav", "mp3", "aif", "aiff", "aifc", "m4a", "mp4", "aac", "flac", "ogg", "oga",
+];
+
+fn is_import_folder(path: &std::path::Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
 }
 
 fn is_dropped_looper(path: &std::path::Path) -> bool {
@@ -2621,6 +2678,28 @@ fn update_missing_rows(window: &BpmBatchWindow, entries: &[bpm_batch::MissingFil
     )));
 }
 
+fn open_preferences(app: &AppWindow, window: &PreferencesWindow, tab: i32) {
+    let opening = !window.window().is_visible();
+    if opening {
+        window.set_idle_seconds(app.get_cover_idle_seconds().to_string().into());
+        let height = app.get_waveform_height();
+        window.set_waveform_hidden(height == 0);
+        window.set_waveform_size(match height {
+            1..=86 => 0,
+            154.. => 2,
+            _ => 1,
+        });
+        window.set_show_playlists(app.get_show_playlists());
+        window.set_show_library_bpm(app.get_show_library_bpm());
+        window.set_message("".into());
+    }
+    if opening || window.get_tab() != tab {
+        window.set_tab(tab);
+        window.invoke_tab_changed(tab);
+    }
+    show_settings(app, window);
+}
+
 fn show_settings(app: &AppWindow, settings: &impl ComponentHandle) {
     use slint::winit_030::WinitWindowAccessor;
 
@@ -2658,6 +2737,7 @@ fn main() -> Result<(), slint::PlatformError> {
         rc::Rc,
     };
     let app = AppWindow::new()?;
+    app.set_mixed_import_available(cfg!(target_os = "macos"));
     let weak = app.as_weak();
     app.global::<MainFocus>().on_restore(move || {
         if let Some(app) = weak.upgrade() {
@@ -2665,9 +2745,8 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     let preferences_window = PreferencesWindow::new()?;
-    let audio_window = preferences_window.as_weak().upgrade().unwrap();
-    let midi_window = preferences_window.as_weak().upgrade().unwrap();
-    let shortcuts_window = preferences_window.as_weak().upgrade().unwrap();
+    let audio_window = &preferences_window;
+    let midi_window = &preferences_window;
     let bpm_window = BpmWindow::new()?;
     let import_window = ImportWindow::new()?;
     let missing_window = MissingAudioWindow::new()?;
@@ -2861,26 +2940,21 @@ fn main() -> Result<(), slint::PlatformError> {
     let main = app.as_weak();
     app.on_show_audio(move || {
         if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
-            window.set_tab(1);
-            show_settings(&app, &window);
-            app.invoke_refresh_outputs();
+            open_preferences(&app, &window, 1);
         }
     });
     let weak = midi_window.as_weak();
     let main = app.as_weak();
     app.on_show_midi(move || {
         if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
-            window.set_tab(2);
-            show_settings(&app, &window);
-            app.invoke_refresh_midi();
+            open_preferences(&app, &window, 2);
         }
     });
-    let weak = shortcuts_window.as_weak();
+    let weak = preferences_window.as_weak();
     let main = app.as_weak();
     app.on_show_shortcuts(move || {
         if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
-            window.set_tab(3);
-            show_settings(&app, &window);
+            open_preferences(&app, &window, 3);
         }
     });
     let main = app.as_weak();
@@ -2954,21 +3028,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let main = app.as_weak();
     app.on_show_preferences(move || {
         if let (Some(window), Some(app)) = (weak.upgrade(), main.upgrade()) {
-            window.set_tab(0);
-            window.set_idle_seconds(app.get_cover_idle_seconds().to_string().into());
-            let height = app.get_waveform_height();
-            window.set_waveform_hidden(height == 0);
-            window.set_show_playlists(app.get_show_playlists());
-            window.set_show_library_bpm(app.get_show_library_bpm());
-            window.set_waveform_size(if height == 0 || (87..154).contains(&height) {
-                1
-            } else if height < 87 {
-                0
-            } else {
-                2
-            });
-            window.set_message("".into());
-            show_settings(&app, &window);
+            open_preferences(&app, &window, 0);
         }
     });
     #[cfg(target_os = "macos")]
@@ -3298,7 +3358,6 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         if let Some(app) = main.upgrade() {
             match tab {
-                0 => app.invoke_show_preferences(),
                 1 => app.invoke_refresh_outputs(),
                 2 => app.invoke_refresh_midi(),
                 _ => {}
@@ -3388,26 +3447,19 @@ fn main() -> Result<(), slint::PlatformError> {
     let output_names = Rc::new(RefCell::new(Vec::<String>::new()));
     let output_devices = Rc::new(RefCell::new(Vec::<player::AudioOutputDevice>::new()));
     let active_output = Rc::new(RefCell::new(player::OutputSelection::default()));
+    let output_choices = Rc::new(OutputChoices::attach(&preferences_window));
+    let choices = output_choices.clone();
     let available = output_devices.clone();
     let weak_audio = audio_window.as_weak();
     audio_window.on_audio_device_changed(move |index| {
         let (pairs, rates, buffers) = audio_capabilities(&available.borrow(), index);
         if let Some(window) = weak_audio.upgrade() {
             let pair_index = if pairs.is_empty() { -1 } else { 0 };
-            let model = |items: Vec<String>| {
-                ModelRc::new(VecModel::from(
-                    items
-                        .into_iter()
-                        .map(SharedString::from)
-                        .collect::<Vec<_>>(),
-                ))
-            };
-            window.set_pairs(model(pairs));
-            window.set_rates(model(rates));
-            window.set_buffers(model(buffers));
+            choices.set_audio_options(pairs, rates, buffers);
             window.set_pair_index(pair_index);
             window.set_rate_index(0);
             window.set_buffer_index(0);
+            window.invoke_sync_audio_labels();
         }
     });
     app.on_refresh_outputs(move || {
@@ -3512,19 +3564,11 @@ fn main() -> Result<(), slint::PlatformError> {
             .set_title("Importar loopers o audio")
             .add_filter(
                 "Loopers y audio",
-                &[
-                    "swf", "exe", "wav", "mp3", "aif", "aiff", "m4a", "aac", "flac", "ogg",
-                ],
+                &[&["swf", "exe"][..], AUDIO_EXTENSIONS].concat(),
             )
             .pick_files()
         {
-            let has_container = paths.iter().any(|path| {
-                path.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("swf") || ext.eq_ignore_ascii_case("exe")
-                    })
-            });
+            let has_container = paths.iter().any(|path| is_dropped_looper(path));
             let Some((extract, copy)) = (if has_container {
                 ask_import_options()
             } else {
@@ -3538,6 +3582,33 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
+    #[cfg(target_os = "macos")]
+    {
+        let send = commands.clone();
+        let weak = app.as_weak();
+        app.on_import_mixed(move || {
+            if !weak.upgrade().is_some_and(|app| can_import(&app)) {
+                return;
+            }
+            let extensions = [&["swf", "exe"][..], AUDIO_EXTENSIONS].concat();
+            let Some(paths) = mac_import::pick_files_and_folders(&extensions) else {
+                return;
+            };
+            let options = if paths
+                .iter()
+                .any(|p| is_import_folder(p) || is_dropped_looper(p))
+            {
+                ask_import_options()
+            } else {
+                Some((false, false))
+            };
+            if let (Some((extract, copy)), Some(app)) = (options, weak.upgrade().filter(can_import))
+            {
+                app.set_message("Preparando importación…".into());
+                let _ = send.send(Command::ImportConfigured(paths, extract, copy));
+            }
+        });
+    }
     let send = commands.clone();
     let weak = app.as_weak();
     app.on_import_folder(move || {
@@ -3553,7 +3624,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             if let Some(app) = weak.upgrade().filter(can_import) {
                 app.set_message("Buscando loopers en la carpeta…".into());
-                let _ = send.send(Command::ImportFolder(path, extract, copy));
+                let _ = send.send(Command::ImportConfigured(vec![path], extract, copy));
             }
         }
     });
@@ -3675,6 +3746,10 @@ fn main() -> Result<(), slint::PlatformError> {
         if let Ok(id) = key.parse() {
             let _ = send.send(Command::ToggleFavorite(id));
         }
+    });
+    let send = commands.clone();
+    app.on_toggle_current_favorite(move || {
+        let _ = send.send(Command::ToggleCurrentFavorite);
     });
     let send = commands.clone();
     app.on_move_playlist_track(move |key, direction| {
@@ -3962,6 +4037,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let mut generation = None;
     let mut playhead = playhead::Playhead::default();
     let mut shown_clock = None;
+    let mut shown_output_config = None;
     let mut shown_practice_seconds = 0;
     let mut shown_error = None;
     let mut looper_generation = 0;
@@ -3986,12 +4062,17 @@ fn main() -> Result<(), slint::PlatformError> {
             shown_practice_seconds = seconds;
             app.set_practice_time(format!("{:02}:{:02}", seconds / 60, seconds % 60).into());
         }
+        let visible_preferences = audio_weak
+            .upgrade()
+            .filter(|window| window.window().is_visible());
+        let audio_settings_open = visible_preferences
+            .as_ref()
+            .is_some_and(|window| window.get_tab() == 1);
         let eligible = focused.get()
             && app.get_playing()
             && app.get_loaded()
             && !app.get_tablist_open()
-            && !app.get_audio_open()
-            && !app.get_midi_open()
+            && visible_preferences.is_none()
             && !app.get_importing()
             && app.get_cover_image().size().width > 0;
         if !eligible {
@@ -4192,35 +4273,31 @@ fn main() -> Result<(), slint::PlatformError> {
                     let mut names = output_names.borrow_mut();
                     names.clear();
                     names.push(String::new());
-                    let mut labels = vec![SharedString::from("Predeterminada del sistema")];
                     for device in devices {
-                        labels
-                            .push(format!("{} ({} canales)", device.name, device.channels).into());
                         names.push(device.name);
                     }
-                    let model = ModelRc::new(VecModel::from(labels));
-                    app.set_output_devices(model.clone());
                     if let Some(window) = audio_weak.upgrade() {
-                        window.set_devices(model);
                         show_output_selection(
                             &window,
+                            &output_choices,
                             &output_devices.borrow(),
                             &active_output.borrow(),
                         );
                     }
                 }
-                Update::OutputApplied(selection) => {
+                Update::OutputApplied(selection, message) => {
                     *active_output.borrow_mut() = selection.clone();
                     if let Some(window) = audio_weak.upgrade() {
-                        show_output_selection(&window, &output_devices.borrow(), &selection);
-                        window.set_audio_message("Salida de audio actualizada.".into());
+                        show_output_selection(&window, &output_choices, &output_devices.borrow(), &selection);
+                        window.set_audio_message(message.into());
                     }
                 }
-                Update::AudioMessage(message) => {
+                Update::OutputRejected(error) => {
                     if let Some(window) = audio_weak.upgrade() {
-                        window.set_audio_message(message.as_str().into());
+                        show_output_selection(&window, &output_choices, &output_devices.borrow(), &active_output.borrow());
+                        window.set_audio_message(error.as_str().into());
                     }
-                    app.set_message(message.into());
+                    app.set_message(error.into());
                 }
                 Update::MidiNavigation(direction) => {
                     if app.get_library_open() && !app.get_tablist_open() {
@@ -4244,11 +4321,16 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
                 Update::MidiOutputs(outputs, selected, connected) => {
-                    let (ids, labels, index) = midi_output_choices(outputs, selected.as_deref());
+                    let (ids, mut labels, index) = midi_output_choices(outputs, selected.as_deref());
+                    if index > 0 && !connected {
+                        let label = &mut labels[index as usize];
+                        *label = format!("{label} · desconectada").into();
+                    }
                     *midi_output_ids.borrow_mut() = ids;
                     if let Some(window) = midi_weak.upgrade() {
-                        window.set_outputs(ModelRc::new(VecModel::from(labels)));
+                        output_choices.midi.set_vec(labels);
                         window.set_output_index(index);
+                        window.invoke_sync_midi_label();
                         if selected.is_some() && !connected {
                             window.set_midi_message("Salida MIDI recordada, pero no conectada. Actualiza los dispositivos para reintentar.".into());
                         }
@@ -4607,32 +4689,34 @@ fn main() -> Result<(), slint::PlatformError> {
                         window.set_analyzing(false);
                         window.set_message(message.clone().into());
                     }
-                    if let Some(window) = audio_weak.upgrade() {
-                        window.set_message(message.clone().into());
+                    if let Some(window) = audio_weak.upgrade().filter(|w| w.window().is_visible() && w.get_tab() == 1) {
+                        window.set_audio_message(message.clone().into());
                     }
                     app.set_message(message.into());
                 }
             }
         }
         if let Some(status) = &latest_status {
-            if let Some(window) = audio_weak.upgrade() {
+            if let Some(window) = visible_preferences.filter(|_| audio_settings_open) {
                 window.set_left_level(status.output_left_level_pct);
                 window.set_right_level(status.output_right_level_pct);
-                let config = if status.output_error.is_some() {
-                    "Salida de audio no disponible.".to_string()
-                } else {
-                    match status.output_sample_rate {
-                        Some(rate) => format!(
-                            "En uso: {rate} Hz · Búfer: {}",
-                            status.output_buffer_frames.map_or_else(
-                                || "sistema (tamaño desconocido)".to_string(),
-                                |n| format!("{n} frames solicitados"),
-                            )
-                        ),
-                        None => "Salida de audio aún no iniciada.".to_string(),
-                    }
-                };
-                if window.get_current_config().as_str() != config {
+                let output_config = (
+                    status.output_error.is_some(),
+                    status.output_sample_rate,
+                    status.output_buffer_frames,
+                );
+                if shown_output_config != Some(output_config) {
+                    shown_output_config = Some(output_config);
+                    let config = match output_config {
+                        (true, _, _) => "Salida de audio no disponible.".to_string(),
+                        (false, Some(rate), Some(frames)) => {
+                            format!("En uso: {rate} Hz · Búfer: {frames} frames solicitados")
+                        }
+                        (false, Some(rate), None) => {
+                            format!("En uso: {rate} Hz · Búfer: sistema (tamaño desconocido)")
+                        }
+                        (false, None, _) => "Salida de audio aún no iniciada.".to_string(),
+                    };
                     window.set_current_config(config.into());
                 }
             }
@@ -4684,7 +4768,7 @@ fn main() -> Result<(), slint::PlatformError> {
             app.set_position(position);
         }
         if let Some(timer) = timer_weak.upgrade() {
-            let interval = ui_poll_interval(app.get_playing(), app.get_audio_open());
+            let interval = ui_poll_interval(app.get_playing(), audio_settings_open);
             if timer.interval() != interval {
                 timer.set_interval(interval);
             }
@@ -5058,7 +5142,7 @@ mod tests {
                 missing.show().unwrap();
                 assert_eq!(windows.borrow().len(), 5);
                 for (window, (name, width, height)) in windows.borrow().iter().zip([
-                    ("Preferencias", 800, 700),
+                    ("Preferencias", 800, 600),
                     ("BPM", 440, 270),
                     ("Reanálisis de BPM", 680, 430),
                     ("Importación", 650, 460),
@@ -5076,20 +5160,78 @@ mod tests {
                         "{name}: no se dibujó la cabecera"
                     );
                 }
-                for tab in 1..=3 {
-                    preferences.set_tab(tab);
+                let app = AppWindow::new().unwrap();
+                let transitions = Rc::new(RefCell::new(Vec::new()));
+                let changes = transitions.clone();
+                preferences.on_tab_changed(move |tab| changes.borrow_mut().push(tab));
+                preferences.set_idle_seconds("123".into());
+                for tab in [1, 2, 3, 0] {
+                    open_preferences(&app, &preferences, tab);
+                    open_preferences(&app, &preferences, tab);
                     let window = windows.borrow()[0].clone();
+                    window.set_size(slint::PhysicalSize::new(680, 520));
                     window.request_redraw();
-                    let mut pixels = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(800, 700);
+                    let mut pixels = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(680, 520);
                     assert!(window.draw_if_needed(|renderer| {
-                        renderer.render(pixels.make_mut_slice(), 800);
+                        renderer.render(pixels.make_mut_slice(), 680);
                     }));
-                    let content = &pixels.as_slice()[90 * 800..180 * 800];
+                    let content = &pixels.as_slice()[90 * 680..180 * 680];
                     assert!(
                         content.iter().any(|pixel| pixel.r > 150),
                         "pestaña {tab} vacía"
                     );
                 }
+                assert_eq!(*transitions.borrow(), [1, 2, 3, 0]);
+                assert_eq!(preferences.get_idle_seconds().as_str(), "123");
+                preferences.hide().unwrap();
+                app.set_cover_idle_seconds(42);
+                open_preferences(&app, &preferences, 2);
+                assert_eq!(preferences.get_idle_seconds().as_str(), "42");
+
+                let choices = OutputChoices::attach(&preferences);
+                slint::platform::update_timers_and_animations();
+                let device = player::AudioOutputDevice {
+                    id: "test".into(),
+                    name: "Interfaz de prueba".into(),
+                    channels: 4,
+                    sample_rates: vec![44_100, 48_000],
+                    buffer_size_min: Some(128),
+                    buffer_size_max: Some(512),
+                    is_default: true,
+                };
+                let selected = player::OutputSelection {
+                    device_name: Some(device.name.clone()),
+                    first_channel: 2,
+                    sample_rate: Some(48_000),
+                    buffer_frames: Some(256),
+                };
+                for label in ["Controlador", "Controlador actualizado"] {
+                    show_output_selection(
+                        &preferences,
+                        &choices,
+                        std::slice::from_ref(&device),
+                        &selected,
+                    );
+                    choices
+                        .midi
+                        .set_vec(vec!["Sin salida".into(), label.into()]);
+                    preferences.set_output_index(1);
+                    preferences.invoke_sync_midi_label();
+                    slint::platform::update_timers_and_animations();
+                    assert_eq!(preferences.get_device_index(), 1);
+                    assert_eq!(preferences.get_pair_index(), 1);
+                    assert_eq!(preferences.get_rate_index(), 2);
+                    assert_eq!(preferences.get_buffer_index(), 2);
+                    assert_eq!(preferences.get_output_index(), 1);
+                }
+                show_output_selection(&preferences, &choices, &[], &selected);
+                slint::platform::update_timers_and_animations();
+                assert_eq!(preferences.get_device_index(), 1);
+                assert_eq!(preferences.get_pair_index(), -1);
+                assert_eq!(
+                    choices.devices.row_data(1).unwrap().as_str(),
+                    "Interfaz de prueba (no disponible)"
+                );
             })
             .unwrap()
             .join()
@@ -5204,6 +5346,21 @@ mod tests {
                         })
                     })
                     .expect("el CUE guardado no se dibujó sobre la forma de onda");
+                let waveform_height = app.get_waveform_height();
+                app.set_waveform_height(0);
+                let hidden_wave = render("Tema de prueba");
+                let marker_color = slint::Rgb8Pixel {
+                    r: 74,
+                    g: 222,
+                    b: 128,
+                };
+                assert!(
+                    !(65..170).any(|y| (440..560).any(|x| hidden_wave.as_slice()
+                        [y * size.width as usize + x]
+                        == marker_color)),
+                    "el CUE se dibujó con la onda oculta"
+                );
+                app.set_waveform_height(waveform_height);
                 app.set_cue_markers(ModelRc::default());
                 assert!(
                     empty.as_bytes() != titled.as_bytes(),
@@ -5382,6 +5539,11 @@ mod tests {
                 app.on_toggle_round_guide(move || toggles.set(toggles.get() + 1));
                 press("g");
                 assert_eq!(toggled.get(), 1);
+                let favorites = Rc::new(Cell::new(0));
+                let favorite = favorites.clone();
+                app.on_toggle_current_favorite(move || favorite.set(favorite.get() + 1));
+                press("f");
+                assert_eq!(favorites.get(), 1);
                 let typed = Rc::new(RefCell::new(SharedString::default()));
                 let query = typed.clone();
                 app.on_search_tracks(move |text| *query.borrow_mut() = text);
@@ -5409,7 +5571,9 @@ mod tests {
                 press("x");
                 press(" ");
                 press("g");
-                assert_eq!(typed.borrow().as_str(), "x g");
+                press("f");
+                assert_eq!(typed.borrow().as_str(), "x gf");
+                assert_eq!(favorites.get(), 1);
                 assert_eq!(toggled.get(), 1);
                 assert_eq!(paused.get(), 1);
                 press("\u{1b}");
@@ -6323,14 +6487,21 @@ mod tests {
     }
 
     #[test]
-    fn folder_import_applies_copy_option_to_each_looper() {
+    fn mixed_import_applies_copy_option_to_each_looper_once() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("library");
         let folder = temp.path().join("inputs");
         std::fs::create_dir(&folder).unwrap();
         drop(Library::open(&root).unwrap());
         let mut sources = Vec::new();
-        for id in [21, 22] {
+        let nested = folder.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let individual = temp.path().join("23.swf");
+        for (id, path) in [
+            (21, folder.join("21.swf")),
+            (22, nested.join("22.swf")),
+            (23, individual.clone()),
+        ] {
             let mut tag = olooper_core::import::fixture::define_sound_tag(
                 id,
                 olooper_core::import::swf::FORMAT_ADPCM,
@@ -6338,7 +6509,6 @@ mod tests {
             );
             tag[5..9].copy_from_slice(&2u32.to_le_bytes());
             let swf = olooper_core::import::fixture::fws_file(10, &tag);
-            let path = folder.join(format!("{id}.swf"));
             std::fs::write(&path, &swf).unwrap();
             sources.push((path, swf));
         }
@@ -6348,14 +6518,18 @@ mod tests {
         commands.send(Command::Open(root.clone())).unwrap();
         wait_for(&updates, |u| matches!(u, Update::Library(..)));
         commands
-            .send(Command::ImportFolder(folder, false, true))
+            .send(Command::ImportConfigured(
+                vec![folder, nested, individual, sources[0].0.clone()],
+                false,
+                true,
+            ))
             .unwrap();
         let result = wait_for(&updates, |u| matches!(u, Update::ImportFinished(_)));
         if let Update::ImportFinished(summary) = result {
             assert!(!summary.contains("Error:"), "{summary}");
         }
         let tracks = Library::open(&root).unwrap().list_tracks().unwrap();
-        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks.len(), 3);
         assert!(tracks
             .iter()
             .all(|track| track.source_managed && track.audio_storage == "embedded"));

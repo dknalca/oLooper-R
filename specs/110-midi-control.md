@@ -7,7 +7,8 @@ Options…**, with assignments remembered locally.
 
 ## User-visible behavior
 
-- Slint: **Marcar / desmarcar Favoritos** actúa sobre la pista cargada;
+- Slint: **Añadir / quitar el loop de Favoritas** actúa sobre la pista cargada
+  y también está disponible con **F** fuera de los campos de texto;
   reemplaza la acción MIDI Parar, sin afectar a los controles normales de
   transporte. Las asignaciones antiguas a Parar no se reasignan a Favoritos.
   Al importar un mapa portable se omite `stop` y se conservan las demás
@@ -22,6 +23,11 @@ Options…**, with assignments remembered locally.
   reintentarlo sin seleccionar otra salida; elegir «Sin salida» la desactiva.
 - Cualquier mensaje recibido por la entrada conectada cuenta como actividad y
   oculta la portada ampliada, incluso si no está asignado a una acción.
+- El trabajador MIDI da prioridad a los comandos de configuración ya pendientes
+  y, cuando no los hay, espera directamente los eventos de entrada: una nota o
+  CC despierta el procesamiento sin esperar al siguiente sondeo de 25 ms. Cada
+  ciclo procesa hasta 256 eventos para que la configuración siga avanzando.
+  Los bytes de datos fuera del rango MIDI 0–127 se rechazan.
 - List available MIDI inputs, connect one input at a time, disconnect it, and
   restore the selected input on the next app launch when it is still available.
   USB and Bluetooth devices are supported when the operating system exposes
