@@ -7,7 +7,7 @@ rust-version = "1.89"
 
 [dependencies]
 base64 = "0.22"
-cpal = "0.15"
+cpal = "0.17"
 flate2 = "1"
 fs2 = "0.4"
 id3 = "1.17"
