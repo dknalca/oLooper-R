@@ -255,6 +255,13 @@ pub struct Library {
     operations: std::sync::Arc<operations::Operations>,
 }
 
+struct GroupLocation {
+    file_path: PathBuf,
+    embedded: bool,
+    source_type: String,
+    source_managed: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct QuarantinedFiles {
     directory: PathBuf,
@@ -361,6 +368,12 @@ impl Library {
         self.query_tracks(None, None)
     }
 
+    /// Read catalog metadata without filesystem probes. `exists` is false
+    /// until the caller checks each track's path.
+    pub fn list_tracks_metadata(&self) -> Result<Vec<Track>, String> {
+        self.query_tracks_with_availability(None, None, |_| false)
+    }
+
     /// Read an existing catalog on a background thread without migrations or recovery.
     pub fn read_tracks(root: &Path) -> Result<Vec<Track>, String> {
         let conn = Connection::open_with_flags(
@@ -384,14 +397,14 @@ impl Library {
         source_hash: Option<&str>,
     ) -> Result<Vec<Track>, String> {
         let mut availability = FileAvailability::new(|path: &str| Path::new(path).is_file());
-        self.query_tracks_with_availability(id, source_hash, &mut availability)
+        self.query_tracks_with_availability(id, source_hash, |path| availability.is_file(path))
     }
 
     fn query_tracks_with_availability(
         &self,
         id: Option<i64>,
         source_hash: Option<&str>,
-        availability: &mut FileAvailability<impl FnMut(&str) -> bool>,
+        mut is_file: impl FnMut(&str) -> bool,
     ) -> Result<Vec<Track>, String> {
         // Keep point lookups indexable, and never stat every library file merely
         // to load or edit one row. The row projection stays shared with listing.
@@ -426,7 +439,7 @@ impl Library {
                     } else {
                         file_path.clone()
                     },
-                    exists: availability.is_file(&file_path),
+                    exists: is_file(&file_path),
                     audio_storage: audio_storage.clone(),
                     source_type: r.get(4)?,
                     source_path: r.get(5)?,
@@ -1084,7 +1097,9 @@ impl Library {
                 continue;
             }
             if let Some(track) = self
-                .query_tracks_with_availability(Some(id), source_hash, &mut availability)?
+                .query_tracks_with_availability(Some(id), source_hash, |path| {
+                    availability.is_file(path)
+                })?
                 .into_iter()
                 .find(|track| track.exists)
             {
@@ -1094,7 +1109,9 @@ impl Library {
         // Repeat the current track only when no other candidate is playable.
         match fallback {
             Some((id, path)) if availability.is_file(&path) => Ok(self
-                .query_tracks_with_availability(Some(id), source_hash, &mut availability)?
+                .query_tracks_with_availability(Some(id), source_hash, |path| {
+                    availability.is_file(path)
+                })?
                 .into_iter()
                 .find(|track| track.exists)),
             _ => Ok(None),
@@ -1779,12 +1796,36 @@ impl Library {
     }
 
     pub fn group_directory(&self, source_hash: &str) -> Result<PathBuf, String> {
-        let track = self.group_tracks(source_hash)?.into_iter().next().unwrap();
-        if track.audio_storage == "embedded"
+        self.group_directory_for(&self.first_group_track(source_hash)?)
+    }
+
+    fn first_group_track(&self, source_hash: &str) -> Result<GroupLocation, String> {
+        self.conn
+            .query_row(
+                "SELECT file_path, audio_storage, source_type, source_managed \
+                 FROM tracks WHERE source_hash=?1 ORDER BY id LIMIT 1",
+                [source_hash],
+                |row| {
+                    Ok(GroupLocation {
+                        file_path: PathBuf::from(row.get::<_, String>(0)?),
+                        embedded: row.get::<_, String>(1)? == "embedded",
+                        source_type: row.get(2)?,
+                        source_managed: row.get::<_, i64>(3)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "looper group not found".into())
+    }
+
+    fn group_directory_for(&self, track: &GroupLocation) -> Result<PathBuf, String> {
+        if track.embedded
             && matches!(track.source_type.as_str(), "swf" | "exe")
             && !track.source_managed
         {
-            return PathBuf::from(&track.file_path)
+            return track
+                .file_path
                 .parent()
                 .ok_or("source has no parent directory")?
                 .canonicalize()
@@ -1794,10 +1835,10 @@ impl Library {
             .root
             .canonicalize()
             .map_err(|e| format!("cannot resolve library root: {e}"))?;
-        let dir = PathBuf::from(track.file_path)
+        let dir = track
+            .file_path
             .parent()
-            .ok_or("track has no parent directory")?
-            .to_path_buf();
+            .ok_or("track has no parent directory")?;
         let canonical = dir
             .canonicalize()
             .map_err(|e| format!("looper folder is missing: {e}"))?;
@@ -1808,9 +1849,9 @@ impl Library {
     }
 
     fn group_cover_directory(&self, source_hash: &str) -> Result<PathBuf, String> {
-        let track = self.group_tracks(source_hash)?.into_iter().next().unwrap();
-        if track.audio_storage != "embedded" {
-            return self.group_directory(source_hash);
+        let track = self.first_group_track(source_hash)?;
+        if !track.embedded {
+            return self.group_directory_for(&track);
         }
         let directory = self.cache_directory(&[
             ".olooper-cache",

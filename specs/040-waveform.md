@@ -49,6 +49,16 @@ computation; rendering is canvas-only (no audio decoding per frame).
     Reuse bounded in-memory peak resolutions by native load generation, not
     general catalog refresh; see [300](300-lightweight-derived-ui.md).
 
+## Slint
+
+Slint shows the full-track peaks as a 4,096 × 96 image under the transport
+overlays. The artwork worker rasterizes one half and mirrors it, preserving
+the RGBA pixels for both accelerated and software rendering. With
+`OLOOPER_TIMING=1`, `wave-peaks-start` → `wave-peaks-ready` measures peak
+retrieval (cache or calculation), and `wave-peaks-ready` →
+`wave-raster-ready` measures CPU image preparation. `wave-published` marks
+the later UI update rather than the GPU draw.
+
 ## Supported inputs
 
 - Any `player_load`-compatible file. Peak requests carry a bucket count

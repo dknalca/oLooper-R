@@ -22,6 +22,7 @@ pub mod metronome;
 pub mod midi;
 pub mod player;
 pub mod player_status;
+pub mod practice_history;
 pub mod waveform;
 pub mod waveform_cache;
 

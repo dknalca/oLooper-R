@@ -97,3 +97,32 @@ invalida la elección anticipada. Si se pide el candidato mientras se
 decodifica, el motor reutiliza ese trabajo con los parámetros de la petición
 más reciente. Si Random ya tiene un cambio preparado al final del bucle,
 el botón Random puede adelantar ese cambio con el mismo audio.
+## Medición de carga inmediata
+
+`cargo test --locked --manifest-path crates/olooper-core/Cargo.toml
+benchmark_loop_switch_decode_and_install -- --ignored --nocapture` ejecuta la
+prueba manual con WAV sintético mono de ocho segundos. En macOS Intel (debug),
+20 cargas por caso con salida ya abierta: sin precargar, p50 15,0 ms y p95
+19,6 ms; una vez completada la precarga, p50 0,071 ms y p95 0,097 ms.
+
+Se mide desde la solicitud al motor hasta instalar el PCM. No incluye
+la cola de comandos de Slint, el búfer de salida, el primer sonido audible
+ni el dibujo de la onda.
+
+El motor avisa al trabajador de Slint al terminar una carga asíncrona.
+El aviso no ordena reproducir: el trabajador consulta el estado y aplica
+la selección y la intención de reproducción vigentes. Una carga ya
+precargada se comprueba al atender el comando original. Random al final
+del loop sigue arrancando el siguiente audio directamente en el motor.
+
+El mismo banco de pruebas mide el retraso hasta observar el PCM listo:
+sondeo de 16 ms, p50 4,54 ms y p95 20,58 ms; por aviso, p50 0,074 ms y
+p95 0,148 ms (macOS Intel, debug, 20 muestras por mecanismo). El banco
+usa el cliente del motor y no mide la cola de Slint ni el primer sonido
+audible. Esos pasos y la primera onda visible requieren una prueba de
+extremo a extremo.
+
+La forma de onda y la portada se publican por separado y se validan por
+generación. El diagnóstico `OLOOPER_TIMING=1` distingue la solicitud de
+carga, la aceptación de Play por el motor y la entrega de la onda a Slint;
+estos hitos no miden el primer sonido audible ni el primer píxel presentado.

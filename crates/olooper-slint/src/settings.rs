@@ -15,6 +15,7 @@ pub struct DisplayPreferences {
     pub waveform_height: u32,
     pub show_playlists: bool,
     pub show_library_bpm: bool,
+    pub low_memory_renderer: bool,
 }
 
 impl Default for DisplayPreferences {
@@ -24,6 +25,7 @@ impl Default for DisplayPreferences {
             waveform_height: 126,
             show_playlists: true,
             show_library_bpm: true,
+            low_memory_renderer: false,
         }
     }
 }
@@ -39,8 +41,7 @@ impl DisplayPreferences {
         Ok(Self {
             idle_seconds: idle_seconds as u32,
             waveform_height: waveform_height as u32,
-            show_playlists: true,
-            show_library_bpm: true,
+            ..Self::default()
         })
     }
 
@@ -64,6 +65,11 @@ impl DisplayPreferences {
         preferences.show_library_bpm = object
             .get("show_library_bpm")
             .map_or(Ok(true), |v| v.as_bool().ok_or("show_library_bpm inválido"))?;
+        // An unknown renderer preference must not prevent startup.
+        preferences.low_memory_renderer = object
+            .get("low_memory_renderer")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         Ok(preferences)
     }
 
@@ -73,6 +79,7 @@ impl DisplayPreferences {
             "waveform_height": self.waveform_height,
             "show_playlists": self.show_playlists,
             "show_library_bpm": self.show_library_bpm,
+            "low_memory_renderer": self.low_memory_renderer,
         })
     }
 }
@@ -261,6 +268,7 @@ mod tests {
         let mut hidden = DisplayPreferences::from_values(0, 0).unwrap();
         hidden.show_playlists = false;
         hidden.show_library_bpm = false;
+        hidden.low_memory_renderer = true;
         write(&path, &hidden.json()).unwrap();
         assert_eq!(
             DisplayPreferences::parse(&read(&path).unwrap().unwrap()).unwrap(),

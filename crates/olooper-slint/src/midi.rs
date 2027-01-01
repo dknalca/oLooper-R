@@ -1,4 +1,4 @@
-use crate::{Command, Update};
+use crate::{Command, Update, UpdateSender};
 use olooper_core::midi::{self, MidiLedBinding, MidiManager, MidiMessage, MidiMessageKind};
 use std::{
     collections::{HashMap, HashSet},
@@ -215,7 +215,7 @@ fn save_bindings(
     bindings: &Bindings,
     saved: &mut SavedBindings,
     path: Option<&std::path::Path>,
-    updates: &mpsc::Sender<Update>,
+    updates: &UpdateSender,
 ) {
     if let Some(input) = manager.connected_input() {
         saved.insert(input.id, bindings.clone());
@@ -260,7 +260,7 @@ fn action_keys(bindings: &Bindings, index: usize) -> Vec<(MidiMessageKind, u8, u
     keys
 }
 
-fn send_bindings(bindings: &Bindings, updates: &mpsc::Sender<Update>) {
+fn send_bindings(bindings: &Bindings, updates: &UpdateSender) {
     let mut labels = vec![Vec::new(); ACTION_LABELS.len()];
     for (&key, binding) in bindings {
         if let Some(label) = labels.get_mut(binding.action) {
@@ -386,7 +386,7 @@ mod tests {
     fn output_preference_round_trips_and_rejects_invalid_data() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("midi-output.json");
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = UpdateSender::channel(None);
         save_output_preference(Some(&path), Some("Controller#0"), &sender);
         assert!(receiver.try_recv().is_err());
         let value = crate::settings::read(&path).unwrap().unwrap();
@@ -483,7 +483,7 @@ mod tests {
         ]);
         let ordered = action_keys(&bindings, 0);
         assert_eq!(ordered, vec![first, second]);
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = UpdateSender::channel(None);
         send_bindings(&bindings, &sender);
         let Update::MidiBindings(labels) = receiver.recv().unwrap() else {
             panic!("expected labels")
@@ -658,7 +658,7 @@ fn parse_output_preference(value: &serde_json::Value) -> Result<Option<String>, 
 fn save_output_preference(
     path: Option<&std::path::Path>,
     selected: Option<&str>,
-    updates: &mpsc::Sender<Update>,
+    updates: &UpdateSender,
 ) {
     if let Some(path) = path {
         if let Err(error) =
@@ -676,7 +676,7 @@ fn refresh_outputs(
     bindings: &Bindings,
     selected: &Option<String>,
     retry: bool,
-    updates: &mpsc::Sender<Update>,
+    updates: &UpdateSender,
 ) {
     match midi::list_outputs() {
         Ok(outputs) => {
@@ -739,7 +739,7 @@ fn next_work(
 pub fn worker(
     rx: mpsc::Receiver<MidiCommand>,
     commands: mpsc::Sender<Command>,
-    updates: mpsc::Sender<Update>,
+    updates: UpdateSender,
 ) {
     let mut manager = MidiManager::default();
     let (events, incoming) = mpsc::channel::<MidiMessage>();
@@ -791,7 +791,12 @@ pub fn worker(
     let mut learning = None;
     let mut connected_id = None;
     loop {
-        let first_event = match next_work(&rx, &incoming, Duration::from_millis(25)) {
+        let work = if manager.connected_input().is_some() {
+            next_work(&rx, &incoming, Duration::from_millis(25))
+        } else {
+            rx.recv().map_or(Work::Disconnected, Work::Command)
+        };
+        let first_event = match work {
             Work::Event(event) => Some(event),
             work => {
                 match work {

@@ -30,7 +30,9 @@ fn stage_after(app: &AppWindow, delay: Duration, stage: i32) {
     let weak = app.as_weak();
     Timer::single_shot(delay, move || {
         if let Some(app) = weak.upgrade() {
-            app.set_intro_stage(stage);
+            if app.get_intro_stage() != 0 {
+                app.set_intro_stage(stage);
+            }
         }
     });
 }
@@ -43,9 +45,9 @@ pub fn start(app: &AppWindow) {
     app.set_intro_reduced_motion(reduced);
     app.set_intro_stage(1);
     let (travel, fade, finish) = if reduced {
-        (250, 450, 600)
+        (100, 250, 400)
     } else {
-        (1600, 3400, 3950)
+        (350, 850, 1100)
     };
     stage_after(app, Duration::from_millis(travel), 2);
     stage_after(app, Duration::from_millis(fade), 3);

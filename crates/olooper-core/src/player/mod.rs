@@ -2486,7 +2486,7 @@ impl Engine {
         st
     }
 
-    fn run(mut self, rx: std::sync::mpsc::Receiver<EngineCmd>) {
+    fn run(mut self, rx: std::sync::mpsc::Receiver<EngineCmd>, load_changed: impl Fn()) {
         let mut next_default_output_check =
             std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
@@ -2518,7 +2518,8 @@ impl Engine {
             }
             match cmd {
                 EngineCmd::LoopBoundaryReached { generation } => {
-                    self.commit_boundary_load(generation)
+                    self.commit_boundary_load(generation);
+                    load_changed();
                 }
                 EngineCmd::CancelBoundaryLoad { reply } => {
                     self.cancel_boundary_load();
@@ -2534,6 +2535,7 @@ impl Engine {
                     result,
                 } => {
                     self.cmd_load_ready(generation, path, request, identity, result);
+                    load_changed();
                     self.start_next_prefetch();
                 }
                 EngineCmd::Prefetch { request, reply } => {
@@ -2544,7 +2546,13 @@ impl Engine {
                     request,
                     identity,
                     result,
-                } => self.cmd_prefetch_ready(epoch, request, identity, result),
+                } => {
+                    let was_loading = self.pending_load.is_some();
+                    self.cmd_prefetch_ready(epoch, request, identity, result);
+                    if was_loading && self.pending_load.is_none() {
+                        load_changed();
+                    }
+                }
                 EngineCmd::OutputFailed {
                     generation,
                     device_name,
@@ -3834,6 +3842,12 @@ impl EngineClient {
 /// Spawn the audio thread and return its client. Hardware-free until the
 /// first `load`/`play`.
 pub fn spawn() -> EngineClient {
+    spawn_with_load_notification(|| {})
+}
+
+/// Notify a frontend after handling asynchronous track loads or loop boundaries.
+/// The callback runs on the engine thread and must not block or call the engine.
+pub fn spawn_with_load_notification(load_changed: impl Fn() + Send + 'static) -> EngineClient {
     let (tx, rx) = std::sync::mpsc::channel();
     let loaded_buffer = std::sync::Arc::new(std::sync::RwLock::new(None));
     let waveform_compute_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
@@ -3841,7 +3855,7 @@ pub fn spawn() -> EngineClient {
     let engine_tx = tx.clone();
     std::thread::Builder::new()
         .name("olooper-audio".to_string())
-        .spawn(move || Engine::new(engine_buffer, engine_tx).run(rx))
+        .spawn(move || Engine::new(engine_buffer, engine_tx).run(rx, load_changed))
         .expect("cannot spawn audio thread");
     EngineClient {
         tx,

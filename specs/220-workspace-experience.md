@@ -36,3 +36,11 @@ clearer surface hierarchy, readable secondary text, and visible focus states.
   waveform, filters, favorites, playlists, and the Discover view.
 - Check header and transport wrapping in a smaller window, keyboard navigation
   between tabs, focus indicators, and direct access to Audio/MIDI/Shortcuts.
+## Renderizado en macOS
+
+En Preferencias → Pantalla se puede activar el renderizado por software
+para reducir la huella de memoria. Guardar conserva la elección en el
+dispositivo; la ventana indica que hay que reiniciar para aplicarla. El
+estado inicial y los perfiles anteriores siguen usando el renderizador
+predeterminado, y `SLINT_BACKEND` mantiene prioridad si se indica al
+lanzar la aplicación desde terminal.

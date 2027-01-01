@@ -1065,6 +1065,124 @@ fn prefetch_decodes_a_candidate_without_changing_the_playing_track() {
 }
 
 #[test]
+fn async_load_failure_notifies_after_status_is_available() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("broken.wav");
+    std::fs::write(&path, b"not audio").unwrap();
+    let (wake, notifications) = std::sync::mpsc::channel();
+    let engine = spawn_with_load_notification(move || {
+        let _ = wake.send(());
+    });
+    assert!(engine.load(path.to_str().unwrap().into()).unwrap().loading);
+    notifications
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let status = engine.status().unwrap();
+    assert!(!status.loading);
+    assert!(status.load_error.is_some());
+}
+
+#[test]
+#[ignore = "manual loop switching benchmark; initializes the default audio output"]
+fn benchmark_loop_switch_decode_and_install() {
+    use std::time::{Duration, Instant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = pcm_wav(8000 * 8);
+    let mut cold = Vec::new();
+    let mut warm = Vec::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut engine = Engine::new(Arc::new(std::sync::RwLock::new(None)), tx);
+    for i in 0..21 {
+        let path = directory.path().join(format!("{i}.wav"));
+        std::fs::write(&path, &bytes).unwrap();
+        let path = path.to_str().unwrap();
+        let request = AudioLoadRequest::file(path.into(), path.into());
+        let start = Instant::now();
+        assert!(engine.cmd_load_request(request.clone()).unwrap().loading);
+        let EngineCmd::LoadReady {
+            generation,
+            path,
+            request: loaded_request,
+            identity,
+            result,
+        } = rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("expected decode completion");
+        };
+        engine.cmd_load_ready(generation, path, loaded_request, identity, result);
+        assert!(engine.status().loaded, "{:?}", engine.status());
+        if i != 0 {
+            cold.push(start.elapsed());
+        }
+
+        let next = directory.path().join(format!("{i}-next.wav"));
+        std::fs::write(&next, &bytes).unwrap();
+        let next = next.to_str().unwrap();
+        let request = AudioLoadRequest::file(next.into(), next.into());
+        assert!(engine.cmd_prefetch(request.clone()).unwrap());
+        let EngineCmd::PrefetchReady {
+            epoch,
+            request: prefetched,
+            identity,
+            result,
+        } = rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("expected prefetch completion");
+        };
+        engine.cmd_prefetch_ready(epoch, prefetched, identity, result);
+        let start = Instant::now();
+        let status = engine.cmd_load_request(request).unwrap();
+        assert!(status.loaded && !status.loading, "{status:?}");
+        if i != 0 {
+            warm.push(start.elapsed());
+        }
+    }
+    for (name, samples) in [("uncached", &mut cold), ("prefetched", &mut warm)] {
+        samples.sort_unstable();
+        eprintln!("{name}: p50 {:?}, p95 {:?}", samples[9], samples[18]);
+    }
+
+    let (wake, notifications) = std::sync::mpsc::channel();
+    let client = spawn_with_load_notification(move || {
+        let _ = wake.send(Instant::now());
+    });
+    let mut event_wait = Vec::new();
+    let mut poll_wait = Vec::new();
+    for i in 0..21 {
+        let path = directory.path().join(format!("{i}-observed.wav"));
+        std::fs::write(&path, &bytes).unwrap();
+        let request = client.load(path.to_str().unwrap().into()).unwrap();
+        assert!(request.loading);
+        let next_poll = Duration::from_millis(16);
+        while client.status().unwrap().loading {
+            std::thread::sleep(next_poll);
+        }
+        let observed = Instant::now();
+        let ready = notifications.recv_timeout(Duration::from_secs(5)).unwrap();
+        if i != 0 {
+            poll_wait.push(observed.saturating_duration_since(ready));
+        }
+        let path = directory.path().join(format!("{i}-event.wav"));
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(client.load(path.to_str().unwrap().into()).unwrap().loading);
+        let ready = notifications.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!client.status().unwrap().loading);
+        let observed = Instant::now();
+        if i != 0 {
+            event_wait.push(observed.duration_since(ready));
+        }
+    }
+    for (name, samples) in [
+        ("poll observation", &mut poll_wait),
+        ("event observation", &mut event_wait),
+    ] {
+        samples.sort_unstable();
+        eprintln!("{name}: p50 {:?}, p95 {:?}", samples[9], samples[18]);
+    }
+}
+
+#[test]
 fn requesting_an_active_prefetch_reuses_its_decode_and_latest_request() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("next.wav");

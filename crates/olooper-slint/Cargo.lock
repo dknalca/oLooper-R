@@ -3577,7 +3577,7 @@ dependencies = [
 
 [[package]]
 name = "olooper-core"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "base64",
  "cpal",
@@ -3604,8 +3604,9 @@ dependencies = [
 
 [[package]]
 name = "olooper-slint"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
+ "chrono",
  "image",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

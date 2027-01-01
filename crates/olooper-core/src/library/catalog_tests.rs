@@ -46,7 +46,7 @@ fn catalog_queries_share_positive_and_negative_source_checks() {
         Path::new(path).is_file()
     });
     let tracks = lib
-        .query_tracks_with_availability(None, None, &mut availability)
+        .query_tracks_with_availability(None, None, |path| availability.is_file(path))
         .unwrap();
     assert_eq!(tracks.len(), 64);
     assert!(tracks.windows(2).all(|pair| pair[0].id < pair[1].id));
@@ -57,6 +57,12 @@ fn catalog_queries_share_positive_and_negative_source_checks() {
     assert_eq!(checks.len(), 2);
     assert!(checks.values().all(|count| *count == 1));
     assert_eq!(tracks, lib.list_tracks().unwrap());
+    let mut metadata = lib.list_tracks_metadata().unwrap();
+    assert!(metadata.iter().all(|track| !track.exists));
+    for (track, checked) in metadata.iter_mut().zip(&tracks) {
+        track.exists = checked.exists;
+    }
+    assert_eq!(metadata, tracks);
 }
 
 #[test]
@@ -73,13 +79,13 @@ fn catalog_point_lookups_probe_only_the_selected_row() {
         false
     });
     assert_eq!(
-        lib.query_tracks_with_availability(Some(id), None, &mut availability)
+        lib.query_tracks_with_availability(Some(id), None, |path| availability.is_file(path))
             .unwrap()[0]
             .id,
         id
     );
     assert!(lib
-        .query_tracks_with_availability(Some(id), Some("other"), &mut availability)
+        .query_tracks_with_availability(Some(id), Some("other"), |path| availability.is_file(path))
         .unwrap()
         .is_empty());
     assert_eq!(calls.get(), 1);

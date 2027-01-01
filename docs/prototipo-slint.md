@@ -105,6 +105,68 @@ En una medición sintética en Mac Intel con 100 000 pistas y 40 consultas, el f
 
 Se incluye el renderizador acelerado FemtoVG y se conserva la alternativa por software (`SLINT_BACKEND=winit-software` al ejecutar desde terminal). La fluidez y compatibilidad real de la aceleración deben comprobarse en el Mac de destino; las mediciones anteriores con el renderizador por software no prueban su rendimiento.
 
+En un Mac Intel con macOS 12.7.6, se compararon ambos renderizadores con el
+mismo binario release, red bloqueada y perfiles temporales. Medianas de tres
+arranques por caso; CPU en reposo como porcentaje de un núcleo:
+
+| Catálogo | Renderizador | Primera ventana | CPU | RSS | Huella física |
+|---|---|---:|---:|---:|---:|
+| Sin biblioteca | FemtoVG | 0,56 s | 0,047 % | 71,2 MiB | 130,5 MiB |
+| Sin biblioteca | Software | 0,50 s | 0,041 % | 114,9 MiB | 67,7 MiB |
+| SQLite vacío restaurado | FemtoVG | 0,53 s | 0,051 % | 74,8 MiB | 156,7 MiB |
+| SQLite vacío restaurado | Software | 0,40 s | 0,055 % | 116,8 MiB | 68,1 MiB |
+
+`vmmap` muestra regiones IOAccelerator e IOSurface con FemtoVG y más
+memoria residente en CoreAnimation y el asignador con Software. Los tamaños
+virtuales de esas regiones no equivalen a su coste en `phys_footprint`.
+Ninguna de estas corridas tenía audio ni pistas en memoria.
+
+La 0.9.4 se midió en otra serie intercalada en el mismo Mac, con tres
+arranques por configuración, sin biblioteca:
+
+| Versión | Renderizador | Primera ventana | CPU en reposo | RSS | Huella física |
+|---|---|---:|---:|---:|---:|
+| oLooper 0.8.1 | WebKit | 0,313 s | 0,164 % | 182,7 MiB | 108,4 MiB |
+| oLooper-R 0.9.3 | FemtoVG | 0,470 s | 0,055 % | 71,1 MiB | 165,1 MiB |
+| oLooper-R 0.9.4 | FemtoVG | 0,425 s | 0,041 % | 59,6 MiB | 157,8 MiB |
+| oLooper-R 0.9.4 | Software | 0,350 s | 0,041 % | 103,9 MiB | 61,5 MiB |
+
+Con un WAV sintético silencioso de 20 s en una biblioteca temporal, la 0.9.4
+abrió la salida y generó la onda en ambos modos. Durante la reproducción,
+FemtoVG midió 125,9 MiB de huella física, 69,2 MiB de RSS y 0,67 % de CPU;
+Software, 66,0 MiB, 112,9 MiB y 0,70 %. La prueba no midió tiempos entre
+fotogramas ni latencia audible. Las tres muestras por caso no aíslan el
+coste del icono ni justifican cambiar el renderizador por defecto.
+
+En otra prueba de la 0.9.4 en el mismo Intel, con un catálogo temporal de
+1.001 pistas y un WAV silencioso en reproducción, se enviaron 120 pasos
+por teclado en seis segundos y se verificó la pista seleccionada al final.
+Medianas de tres corridas por modo:
+
+| Renderizador | CPU (% de un núcleo) | RSS | Huella física |
+|---|---:|---:|---:|
+| FemtoVG | 47,6 % | 82,6 MiB | 160,7 MiB |
+| Software | 97,2 % | 121,8 MiB | 73,3 MiB |
+
+Software queda disponible en macOS desde **Preferencias → Pantalla** y
+requiere reiniciar. FemtoVG sigue siendo el predeterminado por su menor
+CPU al desplazar la lista. La prueba no mide tiempos de fotograma ni
+fluidez de redimensionado.
+
+Comparación en macOS Monterey Intel, compilaciones debug, perfiles temporales
+sin biblioteca ni reproducción. Medianas de tres arranques por configuración,
+con 8 segundos de muestreo en reposo después de la introducción:
+
+| Configuración | Primera ventana | CPU (un núcleo) | RSS | Huella física |
+|---|---:|---:|---:|---:|
+| FemtoVG, antes de despertar por eventos | 1,88 s | 1,20 % | 84,5 MiB | 104,8 MiB |
+| FemtoVG, por eventos | 1,45 s | 0,046 % | 84,3 MiB | 101,7 MiB |
+| Software, por eventos | 1,42 s | 0,053 % | 127,9 MiB | 68,0 MiB |
+
+Se mantiene FemtoVG como opción predeterminada. Software gasta menos huella
+física en esta prueba, pero los arranques se solapan y el muestreo en reposo
+no permite comparar la fluidez con la onda y la biblioteca activas.
+
 El código de oLooper-R es MIT. Slint 1.12.1 se utiliza bajo su licencia
 royalty-free para aplicaciones de escritorio; al distribuirlo deben respetarse
 sus condiciones y mantenerse la atribución indicada en el README.
@@ -134,9 +196,70 @@ Las búsquedas por ID al cargar una pista y guardar un CUE reutilizan el índice
 existente; verifican además que el ID aún corresponda a la fila. En el mismo
 benchmark sintético debug, 500 consultas de la última pista en 100.000
 registros tardaron 1.093 ms con búsqueda lineal y 0,21 ms con índice. Es una
-comparación del componente en memoria, no de la latencia total de carga ni de
-la aplicación optimizada. La construcción completa de filas sigue siendo un
-coste pendiente para catálogos grandes.
+comparación del componente en memoria, no de la latencia total de carga.
+La tabla actual formatea las filas bajo demanda y, al estrechar una búsqueda,
+filtra el resultado anterior en vez de volver a recorrer todo el catálogo.
+
+`OLOOPER_TIMING=1` activa las marcas de diagnóstico de arranque, catálogo y
+transición. `click-handled` registra la recepción de un evento de ratón,
+`play-accepted` la aceptación de la orden por el motor, y `wave-published`
+la entrega de la onda a la interfaz. Ninguna de estas marcas mide por sí sola
+la latencia física ni el instante en que el usuario oye o ve el resultado.
+
+En macOS Monterey Intel, con un catálogo temporal de 100.000 pistas y
+compilaciones debug, se midieron tres corridas por versión después de un
+calentamiento. Medianas:
+
+| Hito | Antes | Después |
+|---|---:|---:|
+| Primera ventana visible | 2,60 s | 2,72 s |
+| Biblioteca publicada | 7,54 s | 6,31 s |
+| Catálogo preparado → biblioteca publicada | 1.168 ms | 85 ms |
+| Búsqueda: tres consultas sucesivas | 941 / 815 / 651 ms | 689 / 456 / 582 ms |
+
+La apertura del catálogo mejoró en esta serie; la primera ventana no fue
+más rápida. No se pudo medir el primer clic porque la inyección de ratón
+no produjo una marca de recepción.
+
+En un benchmark debug con 20 WAV sintéticos y salida ya abierta, la instalación
+de PCM tardó 0,10 ms p50 / 0,30 ms p95 con precarga lista, frente a
+25,42 / 34,27 ms sin precarga. La notificación de carga llegó en
+0,075 / 0,535 ms, frente a 10,79 / 18,30 ms con sondeo. Se conservó la
+política de precarga; la onda se publica sin esperar a la portada.
+En seis cambios posteriores a la carga inicial, con dos pistas sintéticas,
+la mediana desde la solicitud fue de 4,35 ms hasta aceptar la reproducción y
+de 142 ms hasta publicar la onda. No se midió una versión anterior con el
+mismo recorrido de transición.
+
+En un microbenchmark optimizado de la rasterización (400 pares alternados,
+imagen de 4.096 × 96 y mismos picos sintéticos), usar la simetría mantuvo
+los píxeles idénticos y redujo la mediana de 1,41 ms a 0,96 ms (p95 de
+2,93 a 2,33 ms). Incluye la creación de la imagen en CPU; no mide la
+obtención de picos, la subida a GPU ni la transición completa.
+
+En un microbenchmark optimizado de 100 pares con un JPEG RGB sintético
+de 1.024 × 1.024, decodificar y preparar el búfer Slint midió 5,13 ms
+antes y 5,10 ms después de decodificar directamente en él. La copia
+anterior (3 MiB, antes en el hilo de interfaz) midió 1,18 ms de mediana
+y ya no se realiza. El benchmark no mide la subida de la textura ni
+la fluidez en pantalla.
+
+En una serie posterior de tres corridas debug por versión, con 100.000
+pistas sintéticas y dos rutas de audio, se compararon una espera de escritura
+de 120 ms y otra de 45 ms con descarte de búsquedas obsoletas. Desde el envío
+de tres teclas sucesivas hasta publicar sus filas, las medianas fueron
+336 / 504 / 336 ms antes y 312 / 228 / 261 ms después. La primera solicitud
+de redibujado tras publicar cada resultado llegó en menos de 1 ms; eso no
+mide la presentación del fotograma.
+
+En esa misma serie el traspaso de catálogo preparado a publicado bajó de
+56 a 4 ms al adelantar la preparación de datos al hilo de apertura, pero
+el tiempo total de apertura no mejoró (3,23 s antes y 3,31 s después).
+En la versión instrumentada, leer y convertir las filas SQLite tomó
+1.094 ms de mediana, comprobar archivos 211 ms, crear el índice 136 ms y
+preparar los datos de presentación 116 ms. Las comprobaciones de archivos
+se mantuvieron antes de publicar; la medición no representa catálogos con
+miles de rutas distintas ni unidades de red.
 
 Si se modifica una favorita mientras se prepara el resultado de una importación
 o conversión, el adaptador conserva el último valor confirmado al incorporar
@@ -152,10 +275,17 @@ representa discos lentos ni esperas por otras operaciones: la escritura sigue
 sincrónica y puede bloquear el transporte bajo contención. Se reproduce con
 `cargo test --locked --offline --manifest-path crates/olooper-core/Cargo.toml benchmark_practice_persistence -- --ignored --nocapture`.
 
-En otra medición sintética debug, reconstruir filtro y filas tomó una mediana
+Antes de introducir filas bajo demanda, una medición sintética debug de la
+reconstrucción del filtro y las filas tomó una mediana
 de 80,18 ms para 10.000 pistas y 1.105,57 ms para 100.000; actualizar una fila,
-0,27 ms y 3,54 ms respectivamente. No incluye SQLite ni dibujo. Se reproduce
-con `cargo test --locked --offline --manifest-path crates/olooper-slint/Cargo.toml benchmark_catalog_refresh_and_single_row -- --ignored --nocapture`.
+0,27 ms y 3,54 ms respectivamente. No incluía SQLite ni dibujo. El benchmark
+actual mide la publicación del modelo, el acceso a 30 filas y el refinamiento
+de consultas: `cargo test --locked --offline --manifest-path crates/olooper-slint/Cargo.toml benchmark_catalog_refresh_and_single_row -- --ignored --nocapture`.
+En la medición debug actual de 100.000 pistas, preparar todas las filas sin
+caché tomó 1.240 ms de mediana, frente a 3,42 ms para publicar el modelo y
+preparar 30 filas. Los tres refinamientos de búsqueda en memoria tardaron
+39,4 ms, 6,05 ms y 0,68 ms; no incluyen el procesamiento de eventos ni el
+dibujo de la interfaz.
 Tras importar o convertir, la construcción del índice del catálogo se realiza
 en el hilo de la operación antes de entregar el resultado al transporte; la
 selección de filas y su publicación siguen en el transporte. No se ha medido

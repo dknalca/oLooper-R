@@ -13,3 +13,24 @@
   audio ausente y reserva el último puesto para eliminar de la biblioteca.
 - En los botones CUE 2–4 el clic derecho ofrece borrar explícitamente el punto.
   CUE 1 permanece fijo. Mayús + 2–4 conserva su comportamiento directo.
+## Navegación en catálogos grandes
+
+Siguiente, Anterior y la precarga localizan el ID en el índice del catálogo
+y buscan su posición en las filas visibles por búsqueda binaria. Las playlists
+conservan su orden manual y se recorren en ese orden. Una playlist que ya
+no existe devuelve una vista vacía.
+
+Random prueba hasta ocho posiciones al azar en vistas de más de ocho filas.
+Si ninguna es válida, cuenta los candidatos y elige uniformemente entre ellos.
+Solo puede reiniciar el ciclo cuando se han agotado las pistas disponibles
+distintas de la actual. Preparar una pista no modifica el historial.
+
+El modelo entrega las filas formateadas bajo demanda. Cada resultado de
+búsqueda o colección reutiliza los datos de presentación del mismo catálogo;
+no genera campos de duración, formato o BPM para todas las coincidencias.
+Ampliar una consulta conserva el orden y filtra las coincidencias anteriores.
+Borrar o sustituir texto consulta de nuevo la colección completa.
+La edición espera 45 ms tras la última pulsación antes de enviar la consulta.
+Cada edición invalida inmediatamente la búsqueda anterior. El trabajador
+descarta peticiones superadas y Slint comprueba de nuevo la revisión antes de
+sustituir el modelo.

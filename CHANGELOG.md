@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased — v0.9.3 en preparación
+## Unreleased — v0.9.4 en preparación
 
 - Mostrar los dos controles MIDI de cada acción en columnas independientes.
 - Aprender o sustituir individualmente el control de cada columna MIDI.

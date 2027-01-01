@@ -288,6 +288,7 @@ component AppHeader inherits Rectangle {
     in property <bool> tablist-open;
     in property <string> library-label;
     in property <string> practice-time;
+    in property <int> practice-streak;
     in property <bool> mixed-import-available;
     callback choose-library();
     callback create-library();
@@ -302,15 +303,16 @@ component AppHeader inherits Rectangle {
     callback imports();
     callback bpm-report();
     callback reset-practice();
+    callback practice-stats();
     height: 54px;
     background: Theme.surface;
     HorizontalBox {
         x: 0px; y: practice.y; height: practice.height;
         width: practice.x - 8px;
         padding: 0px; padding-left: 14px; spacing: 8px; alignment: start;
-        Image { source: @image-url("icons/app.png"); width: 24px; height: 24px; }
+        Image { source: @image-url("icons/app-ui.png"); width: 24px; height: 24px; }
         Cell { text: "oLooper"; color: Theme.text; font-size: 14px; font-weight: 700; }
-        if root.width >= 1000px: Cell { text: "v0.9.3 · sin publicar"; font-size: 10px; }
+        if root.width >= 1000px: Cell { text: "v0.9.4 · sin publicar"; font-size: 10px; }
         Action { text: "Biblioteca…"; enabled: !root.importing; clicked => { root.choose-library(); } }
         Action { text: "Crear…"; enabled: !root.importing; clicked => { root.create-library(); } }
         Action {
@@ -354,11 +356,37 @@ component AppHeader inherits Rectangle {
         }
     }
     practice := Action {
-        width: 150px;
-        x: parent.width - self.width - 14px;
+        width: 126px;
+        x: streak.x - self.width - 5px;
         y: (parent.height - self.height) / 2;
         text: "Práctica " + root.practice-time + " ↺";
         clicked => { root.reset-practice(); }
+    }
+    streak := Rectangle {
+        width: max(47px, streak-count.preferred-width + 25px);
+        height: practice.height; x: practice-stats-button.x - self.width - 5px;
+        y: practice.y; border-radius: 5px; border-width: 1px; border-color: Theme.border;
+        background: Theme.raised;
+        accessible-role: text;
+        accessible-label: "Racha de práctica: " + root.practice-streak + (root.practice-streak == 1 ? " día" : " días");
+        Image {
+            x: 5px; y: (parent.height - self.height) / 2;
+            width: 15px; height: 15px;
+            source: @image-url("icons/practice-streak.svg");
+            colorize: root.practice-streak > 0 ? #ffb15a : Theme.muted;
+        }
+        streak-count := Cell {
+            x: 22px; height: parent.height;
+            text: root.practice-streak + " d";
+            color: root.practice-streak > 0 ? Theme.text : Theme.muted;
+            accessible-role: none;
+        }
+    }
+    practice-stats-button := Action {
+        width: 32px; x: parent.width - self.width - 14px;
+        y: practice.y;
+        text: "Estadísticas de práctica"; icon: @image-url("icons/practice-chart.svg");
+        clicked => { root.practice-stats(); }
     }
     Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Theme.border; }
 }
@@ -794,7 +822,9 @@ component DisplayPanel inherits Rectangle {
     in-out property <bool> show-playlists: true;
     in-out property <bool> show-library-bpm: true;
     in property <string> message;
-    callback apply(string, int, bool, bool, bool);
+    in property <bool> renderer-option-available;
+    in-out property <bool> low-memory-renderer;
+    callback apply(string, int, bool, bool, bool, bool);
     VerticalBox {
         width: parent.width; height: parent.height;
         padding: 14px; spacing: 8px; alignment: start;
@@ -805,7 +835,7 @@ component DisplayPanel inherits Rectangle {
             LineEdit {
                 width: 90px; text <=> root.idle-seconds; input-type: number;
                 accessible-label: "Tiempo de inactividad en segundos";
-                accepted => { root.apply(root.idle-seconds, root.waveform-size, root.waveform-hidden, root.show-playlists, root.show-library-bpm); }
+                accepted => { root.apply(root.idle-seconds, root.waveform-size, root.waveform-hidden, root.show-playlists, root.show-library-bpm, root.low-memory-renderer); }
             }
         }
         Cell { text: "0 desactiva la portada ampliada; por defecto, 60 segundos."; font-size: 10px; }
@@ -819,10 +849,14 @@ component DisplayPanel inherits Rectangle {
         Cell { text: "BIBLIOTECA"; color: Theme.accent; font-weight: 700; font-size: 10px; }
         CheckBox { text: "Mostrar playlists"; checked <=> root.show-playlists; }
         CheckBox { text: "Mostrar BPM en la biblioteca"; checked <=> root.show-library-bpm; }
+        if root.renderer-option-available: CheckBox {
+            text: "Usar renderizado por software para reducir la huella de memoria (requiere reiniciar)";
+            checked <=> root.low-memory-renderer;
+        }
         HorizontalBox {
             padding: 0px; spacing: 8px;
             Cell { text: root.message; horizontal-stretch: 1; }
-            Action { text: "Guardar"; clicked => { root.apply(root.idle-seconds, root.waveform-size, root.waveform-hidden, root.show-playlists, root.show-library-bpm); } }
+            Action { text: "Guardar"; clicked => { root.apply(root.idle-seconds, root.waveform-size, root.waveform-hidden, root.show-playlists, root.show-library-bpm, root.low-memory-renderer); } }
         }
     }
 }
@@ -895,6 +929,77 @@ component ShortcutsPanel inherits Rectangle {
     }
 }
 
+export struct PracticeDay {
+    date: string,
+    duration: string,
+    fraction: float,
+}
+
+export component PracticeStatsWindow inherits Window {
+    title: "Estadísticas de práctica";
+    preferred-width: 680px; preferred-height: 390px;
+    min-width: 460px; min-height: 340px;
+    background: Theme.app;
+    in-out property <int> days: 7;
+    in-out property <bool> example;
+    in property <[PracticeDay]> entries;
+    in property <string> summary;
+    in property <string> message;
+    in property <string> scale;
+    in-out property <string> detail;
+    callback refresh();
+    VerticalBox {
+        padding: 18px; spacing: 10px;
+        Text { text: "Tiempo de práctica"; color: Theme.text; font-size: 19px; font-weight: 700; }
+        HorizontalBox {
+            padding: 0px; spacing: 5px;
+            for period in [7, 30, 90]: Action {
+                text: period + " días"; active: root.days == period;
+                clicked => { root.days = period; root.refresh(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Action {
+                text: root.example ? "Volver al historial" : "Ver ejemplo";
+                clicked => { root.example = !root.example; root.refresh(); }
+            }
+        }
+        Cell { text: root.example ? "DATOS DE EJEMPLO · No se guardan" : "HISTORIAL LOCAL"; color: Theme.accent; }
+        Cell { text: root.summary; }
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.surface; border-radius: 6px;
+            clip: true;
+            Cell { x: 8px; y: 3px; text: root.scale; font-size: 10px; height: 16px; }
+            chart := Rectangle {
+                x: 8px; y: 23px; width: parent.width - 16px; height: parent.height - 47px;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+                for day[index] in root.entries: Rectangle {
+                    x: index * self.width;
+                    width: chart.width / max(1, root.entries.length);
+                    height: chart.height;
+                    accessible-role: button;
+                    accessible-label: day.date + ": " + day.duration;
+                    accessible-action-default => { root.detail = day.date + " · " + day.duration; }
+                    Rectangle {
+                        width: max(1px, parent.width - 2px);
+                        height: day.fraction > 0 ? max(2px, parent.height * day.fraction) : 1px;
+                        y: parent.height - self.height;
+                        border-radius: 2px;
+                        background: day.fraction == 0 ? Theme.border : hit.has-hover ? Theme.text : Theme.accent;
+                    }
+                    hit := TouchArea { clicked => { root.detail = day.date + " · " + day.duration; } }
+                }
+            }
+            if root.entries.length > 0: Cell { x: 8px; y: parent.height - 22px; text: root.entries[0].date; font-size: 10px; height: 18px; }
+            if root.entries.length > 0: Cell {
+                x: 8px; width: parent.width - 16px; y: parent.height - 22px;
+                text: root.entries[root.entries.length - 1].date; horizontal-alignment: right; font-size: 10px; height: 18px;
+            }
+        }
+        Cell { text: root.detail != "" ? root.detail : root.message; }
+    }
+}
+
 export component PreferencesWindow inherits Window {
     title: "Preferencias";
     preferred-width: 800px; preferred-height: 600px;
@@ -907,6 +1012,8 @@ export component PreferencesWindow inherits Window {
     in-out property <bool> waveform-hidden <=> display.waveform-hidden;
     in-out property <bool> show-playlists <=> display.show-playlists;
     in-out property <bool> show-library-bpm <=> display.show-library-bpm;
+    in property <bool> renderer-option-available;
+    in-out property <bool> low-memory-renderer <=> display.low-memory-renderer;
     in property <string> message;
     in property <[string]> devices;
     in property <[string]> pairs;
@@ -929,7 +1036,12 @@ export component PreferencesWindow inherits Window {
     in property <string> last-received;
     in property <int> learning: -1;
     in property <int> learning-slot: -1;
-    callback apply(string, int, bool, bool, bool);
+    in property <bool> record-practice;
+    in property <bool> practice-available;
+    in property <string> practice-message;
+    callback change-practice(bool);
+    callback clear-practice();
+    callback apply(string, int, bool, bool, bool, bool);
     callback audio-refresh();
     callback audio-device-changed(int);
     callback audio-apply(int, string, string, string);
@@ -953,7 +1065,7 @@ export component PreferencesWindow inherits Window {
         padding: 4px; spacing: 4px;
         HorizontalBox {
             padding: 4px; spacing: 6px;
-            for entry[index] in ["Pantalla", "Audio", "MIDI", "Atajos"]: Action {
+            for entry[index] in ["Pantalla", "Audio", "MIDI", "Atajos", "Práctica"]: Action {
                 text: entry; active: root.tab == index;
                 clicked => { if root.tab != index { root.tab = index; root.tab-changed(index); } }
             }
@@ -963,7 +1075,8 @@ export component PreferencesWindow inherits Window {
             display := DisplayPanel {
                 width: parent.width; height: parent.height; visible: root.tab == 0;
                 message: root.message;
-                apply(idle, size, hidden, playlists, bpm) => { root.apply(idle, size, hidden, playlists, bpm); }
+                renderer-option-available: root.renderer-option-available;
+                apply(idle, size, hidden, playlists, bpm, software) => { root.apply(idle, size, hidden, playlists, bpm, software); }
             }
             audio := AudioPanel {
                 width: parent.width; height: parent.height; visible: root.tab == 1;
@@ -992,13 +1105,28 @@ export component PreferencesWindow inherits Window {
                 export-map => { root.midi-export-map(); }
             }
             ShortcutsPanel { width: parent.width; height: parent.height; visible: root.tab == 3; }
+            if root.tab == 4: VerticalBox {
+                width: parent.width; height: parent.height;
+                padding: 14px; spacing: 10px; alignment: start;
+                Text { text: "Historial de práctica"; color: Theme.text; font-size: 19px; font-weight: 700; }
+                Cell { text: "Guarda el tiempo de reproducción activa por día en este dispositivo."; }
+                Action {
+                    text: root.record-practice ? "Desactivar registro" : "Registrar historial";
+                    enabled: root.practice-available;
+                    clicked => { root.change-practice(!root.record-practice); }
+                }
+                Cell { text: "Desactivar el registro conserva el historial y no cambia el contador."; }
+                Action { text: "Borrar historial…"; enabled: root.practice-available; clicked => { root.clear-practice(); } }
+                Cell { text: root.practice-message; }
+            }
         }
     }
 }
 
 export component AppWindow inherits Window {
+    callback updates-ready();
     title: "oLooper-R";
-    icon: @image-url("icons/app.png");
+    icon: @image-url("icons/app-ui.png");
     preferred-width: 1180px;
     preferred-height: 760px;
     min-width: 880px;
@@ -1008,7 +1136,7 @@ export component AppWindow inherits Window {
     changed height => { root.compact = root.height < 680px; }
     private property <length> track-row-height: root.compact ? 29px : 33px;
     background: Theme.app;
-    in property <int> intro-stage: 0;
+    in-out property <int> intro-stage: 0;
     in property <length> intro-header-y: 13px;
     in property <bool> intro-reduced-motion: false;
     in property <string> intro-quote;
@@ -1064,6 +1192,7 @@ export component AppWindow inherits Window {
     in-out property <int> random-mode: 0;
     in property <string> random-remaining;
     in property <string> practice-time: "00:00";
+    in property <int> practice-streak;
     in property <float> loop-start: 0;
     in property <float> loop-end: 1000;
     in property <int> track-count: 0;
@@ -1089,6 +1218,7 @@ export component AppWindow inherits Window {
     in property <int> waveform-height: 126;
     in property <bool> show-playlists: true;
     in property <bool> show-library-bpm: true;
+    in property <bool> low-memory-renderer;
     out property <float> effective-bpm: root.track-bpm * root.speed / 100;
     in property <float> volume: 80;
     private property <bool> loop-controls: false;
@@ -1096,6 +1226,7 @@ export component AppWindow inherits Window {
     callback choose-library();
     callback create-library();
     callback reset-practice();
+    callback practice-stats();
     callback import-files();
     callback import-folder();
     callback import-mixed();
@@ -1229,6 +1360,10 @@ export component AppWindow inherits Window {
     shortcuts := FocusScope {
         width: parent.width; height: parent.height;
         key-pressed(event) => {
+            if event.text == Key.Escape && root.intro-stage != 0 {
+                root.intro-stage = 0;
+                return accept;
+            }
             if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt && (event.text == "f" || event.text == "F") {
                 root.focus-search();
                 return accept;
@@ -1299,6 +1434,7 @@ export component AppWindow inherits Window {
             tablist-open: root.tablist-open;
             library-label: root.library-label;
             practice-time: root.practice-time;
+            practice-streak: root.practice-streak;
             mixed-import-available: root.mixed-import-available;
             choose-library => { root.choose-library(); }
             create-library => { root.create-library(); }
@@ -1306,6 +1442,7 @@ export component AppWindow inherits Window {
             import-folder => { root.import-folder(); }
             import-mixed => { root.import-mixed(); }
             reset-practice => { root.reset-practice(); }
+            practice-stats => { root.practice-stats(); }
             preferences => { root.show-preferences(); }
             audio => { root.show-audio(); }
             midi => { root.show-midi(); }
@@ -1351,7 +1488,7 @@ export component AppWindow inherits Window {
                         Image {
                             width: parent.width; height: parent.height;
                             image-fit: cover;
-                            source: root.cover-image.width > 0 ? root.cover-image : @image-url("icons/app.png");
+                            source: root.cover-image.width > 0 ? root.cover-image : @image-url("icons/app-ui.png");
                             opacity: root.cover-image.width > 0 ? 1 : 0.45;
                         }
                         Rectangle {
@@ -1936,23 +2073,26 @@ export component AppWindow inherits Window {
         width: parent.width; height: parent.height;
         background: Theme.app;
         opacity: root.intro-stage >= 3 ? 0 : 1;
-        animate opacity { duration: root.intro-reduced-motion ? 100ms : 500ms; }
-        TouchArea { width: parent.width; height: parent.height; }
+        animate opacity { duration: root.intro-reduced-motion ? 100ms : 220ms; }
+        TouchArea {
+            width: parent.width; height: parent.height;
+            clicked => { root.intro-stage = 0; }
+        }
         Image {
-            source: @image-url("icons/app.png");
+            source: @image-url("icons/app-ui.png");
             image-fit: contain;
             width: root.intro-stage >= 2 ? 24px : 176px;
             height: self.width;
             x: root.intro-stage >= 2 ? 16px : (parent.width - self.width) / 2;
             y: root.intro-stage >= 2 ? root.intro-header-y : parent.height * 0.38 - self.height / 2;
-            animate x, y, width, height { duration: root.intro-reduced-motion ? 150ms : 1800ms; easing: ease-in-out; }
+            animate x, y, width, height { duration: root.intro-reduced-motion ? 150ms : 500ms; easing: ease-in-out; }
         }
         VerticalBox {
             x: parent.width * 0.15; y: parent.height * 0.61;
             width: parent.width * 0.7;
             spacing: 12px;
             opacity: root.intro-stage >= 2 ? 0 : 1;
-            animate opacity { duration: root.intro-reduced-motion ? 100ms : 500ms; }
+            animate opacity { duration: root.intro-reduced-motion ? 100ms : 220ms; }
             Text {
                 text: "“" + root.intro-quote + "”";
                 color: Theme.text; font-size: 16px;

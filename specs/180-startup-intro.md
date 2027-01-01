@@ -14,6 +14,8 @@ initialization or audio readiness.
 - Fade the quote before the logo reaches the toolbar, then fade the intro layer
   so the live app is revealed underneath.
 - Respect the system reduced-motion preference with a shorter transition.
+- Dismiss the overlay by clicking it or pressing Escape. A pending animation
+  timer does not bring it back. The normal transition lasts 1.1 seconds.
 
 ## Acceptance criteria
 
@@ -27,7 +29,29 @@ initialization or audio readiness.
 The Slint interface displays an introductory overlay using the application icon
 and a randomly selected attributed quote. Timers fade the quote, move the logo
 to the header, then remove the overlay without waiting for library or audio work.
+The main window gets its first redraw before the remaining UI and its dialogs
+are initialized. Startup then requests the remembered library without waiting
+for the overlay to finish.
 On Windows the transition is shortened when system client-area animations are
 disabled. Other platforms currently use the standard timing; system reduced
 motion detection there remains pending. Timing and visual alignment still
 require interactive verification across window sizes and platforms.
+
+## Imagen de arranque
+
+La ventana, la cabecera, la portada de reserva y la intro comparten un PNG
+de 384 × 384. La intro lo muestra a un máximo de 176 px lógicos, por lo que
+mantiene resolución para pantallas 2× con menos píxeles por decodificar. El
+archivo original de 1024 × 1024 se conserva como recurso fuente.
+
+## Medición del arranque
+
+`OLOOPER_TIMING=1` registra el primer redibujado, el fin de la preparación de
+la interfaz, la recepción de un clic y la publicación de la biblioteca como
+hitos separados. El catálogo avisa al trabajador al terminar la lectura;
+ reabrir la ruta ya guardada no vuelve a escribir la preferencia.
+
+La preparación distingue la apertura de SQLite, lectura de metadatos,
+comprobación de archivos, indexación y preparación de los datos de
+presentación. La disponibilidad se comprueba antes de publicar el catálogo;
+la carga de una pista sigue verificando su archivo.

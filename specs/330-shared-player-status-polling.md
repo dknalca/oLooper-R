@@ -81,3 +81,12 @@ high-frequency position/levels from general renders are separate increments.
 - Real React consumers with mocked IPC show ten reads in a steady one-second
   shared window, four after closing the audio session and zero after unmounting.
 - No Rust/dependency changes, native bundle rebuild or physical audio validation.
+## Actualización por evento en Slint
+
+La interfaz recibe las actualizaciones al publicarse y solo mantiene un
+temporizador de interpolación mientras reproduce. El trabajador consulta el
+transporte cada 16 ms en reproducción, carga o preparación de tono; también
+usa esa cadencia durante las pruebas de salida de audio. Los trabajos de
+biblioteca pendientes se comprueban cada 100 ms; en reposo, el sondeo
+residual del motor es de 500 ms. Los comandos despiertan al trabajador sin
+esperar a ese plazo. Véase `docs/adr/0044-actualizaciones-slint-por-evento.md`.
