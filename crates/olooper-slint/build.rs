@@ -1,12 +1,9 @@
 fn main() {
-    let config = slint_build::CompilerConfiguration::new()
-        .with_style("fluent".into())
-        .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles);
     println!("cargo:rerun-if-changed=ui/app.slint");
     println!("cargo:rerun-if-changed=ui/windows-menu.slint");
     println!("cargo:rerun-if-changed=ui/icons");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        slint_build::compile_with_config("ui/app.slint", config).unwrap();
+        compile_with_stack("ui/app.slint".into());
         return;
     }
 
@@ -31,5 +28,20 @@ fn main() {
     }
     let generated = output.join("app.slint");
     std::fs::write(&generated, source).unwrap();
-    slint_build::compile_with_config(generated, config).unwrap();
+    compile_with_stack(generated);
+}
+
+fn compile_with_stack(source: std::path::PathBuf) {
+    std::thread::Builder::new()
+        .name("slint-compiler".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let config = slint_build::CompilerConfiguration::new()
+                .with_style("fluent".into())
+                .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles);
+            slint_build::compile_with_config(source, config).unwrap()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
