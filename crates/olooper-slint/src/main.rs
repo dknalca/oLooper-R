@@ -3630,9 +3630,14 @@ fn initialize_app(
     practice_window.on_refresh(move || {
         if let Some(window) = stats_weak.upgrade() {
             window.set_entries(ModelRc::default());
-            window.set_summary("".into());
-            window.set_scale("".into());
-            window.set_detail("".into());
+            window.set_total("".into());
+            window.set_active_days("".into());
+            window.set_average("".into());
+            window.set_scale_step(0);
+            window.set_activity_fraction(0.0);
+            window.set_best_day("".into());
+            window.set_comparison("".into());
+            window.set_selected_day(-1);
             let request = practice::Command::View {
                 days: match window.get_days() {
                     30 => 30,
@@ -4490,6 +4495,16 @@ fn initialize_app(
             match update {
                 Update::PracticeStreak(days) => app.set_practice_streak(days),
                 Update::PracticeSettings(enabled, available, error) => {
+                    if let Some(window) = stats_weak.upgrade() {
+                        window.set_recording_status(
+                            match (available, enabled) {
+                                (false, _) => "Historial no disponible",
+                                (true, true) => "Registro activo",
+                                (true, false) => "Registro desactivado · Preferencias → Práctica",
+                            }
+                            .into(),
+                        );
+                    }
                     if let Some(window) = audio_weak.upgrade() {
                         window.set_record_practice(enabled);
                         window.set_practice_available(available);

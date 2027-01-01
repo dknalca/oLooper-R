@@ -52,28 +52,61 @@ impl Drop for Worker {
 #[derive(Debug)]
 pub struct View {
     pub values: Vec<(String, u64)>,
+    previous_total: u64,
 }
 
 pub fn show_view(window: &PracticeStatsWindow, view: View) {
-    let time = |millis: u64| format!("{} min {:02} s", millis / 60_000, millis / 1_000 % 60);
+    let time = |millis: u64| {
+        let seconds = millis / 1_000;
+        if millis > 0 && seconds == 0 {
+            "< 1 s".into()
+        } else if seconds >= 3_600 {
+            format!("{} h {:02} min", seconds / 3_600, seconds / 60 % 60)
+        } else {
+            format!("{} min {:02} s", seconds / 60, seconds % 60)
+        }
+    };
     let total: u64 = view.values.iter().map(|(_, millis)| millis).sum();
     let active = view.values.iter().filter(|(_, millis)| *millis > 0).count() as u64;
-    let maximum = view
-        .values
-        .iter()
-        .map(|(_, millis)| *millis)
-        .max()
-        .unwrap_or(0);
-    let ceiling = maximum.div_ceil(60_000).max(1) * 60_000;
-    window.set_summary(
-        format!(
-            "Total: {}  ·  Días de práctica: {active}  ·  Media por día activo: {}",
-            time(total),
-            time(total.checked_div(active).unwrap_or(0)),
-        )
-        .into(),
-    );
-    window.set_scale(format!("{} min", ceiling / 60_000).into());
+    let best = view.values.iter().max_by_key(|(_, millis)| *millis);
+    let maximum = best.map_or(0, |(_, millis)| *millis);
+    let minutes_per_step = maximum.div_ceil(180_000).max(1);
+    let step = if minutes_per_step > 5 {
+        minutes_per_step.div_ceil(5) * 5
+    } else {
+        minutes_per_step
+    };
+    let ceiling = step * 180_000;
+    window.set_total(time(total).into());
+    window.set_active_days(format!("{active} de {}", view.values.len()).into());
+    window.set_average(if active > 0 {
+        time(total / active).into()
+    } else {
+        "".into()
+    });
+    window.set_scale_step(if active == 0 { 0 } else { step as i32 });
+    window.set_activity_fraction(active as f32 / view.values.len().max(1) as f32);
+    window.set_best_day(match best {
+        Some((date, millis)) if *millis > 0 => {
+            format!("Día con más práctica: {date} · {}", time(*millis)).into()
+        }
+        _ => "".into(),
+    });
+    window.set_comparison(match total.cmp(&view.previous_total) {
+        std::cmp::Ordering::Greater if view.previous_total == 0 => {
+            "Sin práctica en el periodo anterior".into()
+        }
+        std::cmp::Ordering::Equal if total == 0 => "".into(),
+        std::cmp::Ordering::Equal => "Mismo tiempo que en el periodo anterior".into(),
+        ordering => {
+            let direction = if ordering.is_gt() { "más" } else { "menos" };
+            format!(
+                "{} {direction} que en el periodo anterior",
+                time(total.abs_diff(view.previous_total))
+            )
+            .into()
+        }
+    });
     let entries: Vec<_> = view
         .values
         .into_iter()
@@ -136,30 +169,39 @@ fn view(
     example: bool,
 ) -> Result<View, String> {
     let first = today - Days::new(u64::from(days - 1));
+    let previous_first = first - Days::new(u64::from(days));
     let totals = if example {
         BTreeMap::new()
     } else {
         history
             .ok_or("El historial no está disponible.")?
-            .read(&first.to_string(), &today.to_string())
+            .read(&previous_first.to_string(), &today.to_string())
             .map_err(|error| error.to_string())?
     };
     let sample = [
         0, 12, 24, 0, 36, 18, 54, 25, 0, 41, 12, 0, 32, 63, 18, 0, 27,
     ];
+    let millis_for = |date: NaiveDate| {
+        if example {
+            let age = today.signed_duration_since(date).num_days() as usize;
+            sample[age % sample.len()] * 60_000
+        } else {
+            totals.get(&date.to_string()).copied().unwrap_or_default()
+        }
+    };
+    let previous_total = (0..days)
+        .map(|offset| millis_for(previous_first + Days::new(u64::from(offset))))
+        .sum();
     let values = (0..days)
         .map(|offset| {
             let date = first + Days::new(u64::from(offset));
-            let millis = if example {
-                let age = today.signed_duration_since(date).num_days() as usize;
-                sample[age % sample.len()] * 60_000
-            } else {
-                totals.get(&date.to_string()).copied().unwrap_or_default()
-            };
-            (date.format("%d/%m").to_string(), millis)
+            (date.format("%d/%m").to_string(), millis_for(date))
         })
         .collect();
-    Ok(View { values })
+    Ok(View {
+        values,
+        previous_total,
+    })
 }
 
 fn run(path: Option<PathBuf>, receiver: mpsc::Receiver<Command>, updates: UpdateSender) {
@@ -309,13 +351,35 @@ mod tests {
     }
 
     #[test]
+    fn comparison_uses_only_the_immediately_preceding_period() {
+        let mut history = History::open(std::path::Path::new(":memory:")).unwrap();
+        history
+            .add(&BTreeMap::from([
+                ("2026-12-24".into(), 900_000),
+                ("2026-12-25".into(), 60_000),
+                ("2026-12-31".into(), 120_000),
+                ("2027-01-01".into(), 180_000),
+                ("2027-01-07".into(), 240_000),
+                ("2027-01-08".into(), 900_000),
+            ]))
+            .unwrap();
+        let today = NaiveDate::from_ymd_opt(2027, 1, 7).unwrap();
+        let current = view(Some(&history), today, 7, false).unwrap();
+        assert_eq!(current.previous_total, 180_000);
+        assert_eq!(
+            current.values.iter().map(|(_, millis)| millis).sum::<u64>(),
+            420_000
+        );
+    }
+
+    #[test]
     fn example_chart_renders_with_synthetic_data() {
         use slint::{
             platform::{
                 software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
-                Platform, WindowAdapter,
+                Key, Platform, PointerEventButton, WindowAdapter, WindowEvent,
             },
-            ComponentHandle, Model, PhysicalSize, Rgb8Pixel, SharedPixelBuffer,
+            ComponentHandle, LogicalPosition, Model, PhysicalSize, Rgb8Pixel, SharedPixelBuffer,
         };
         use std::rc::Rc;
 
@@ -334,22 +398,43 @@ mod tests {
         let example = view(None, NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(), 30, true).unwrap();
         show_view(&window, example);
         assert_eq!(window.get_entries().row_count(), 30);
+        assert_eq!(window.get_total().as_str(), "10 h 16 min");
+        assert_eq!(window.get_active_days().as_str(), "21 de 30");
+        assert_eq!(window.get_average().as_str(), "29 min 20 s");
+        assert!(window.get_best_day().contains("1 h 03 min"));
+        assert_eq!(window.get_scale_step(), 25);
         window.show().unwrap();
 
         const WIDTH: u32 = 680;
-        const HEIGHT: u32 = 390;
+        const HEIGHT: u32 = 430;
         surface.set_size(PhysicalSize::new(WIDTH, HEIGHT));
         let mut pixels = SharedPixelBuffer::<Rgb8Pixel>::new(WIDTH, HEIGHT);
         assert!(surface.draw_if_needed(|renderer| {
             renderer.render(pixels.make_mut_slice(), WIDTH as usize);
         }));
-        let bars = &pixels.as_slice()[145 * WIDTH as usize..335 * WIDTH as usize];
+        let bars = &pixels.as_slice()[205 * WIDTH as usize..355 * WIDTH as usize];
         assert!(
             bars.iter()
                 .filter(|pixel| pixel.b > 140 && pixel.r < 145)
                 .count()
                 > 2000
         );
+        let position = LogicalPosition::new(84.0, 265.0);
+        window.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position,
+                button: PointerEventButton::Left,
+            });
+        assert_eq!(window.get_selected_day(), 0);
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::RightArrow.into(),
+        });
+        assert_eq!(window.get_selected_day(), 1);
         if let Some(path) = std::env::var_os("OLOOPER_PRACTICE_PREVIEW") {
             let file = std::fs::File::create(path).unwrap();
             image::codecs::jpeg::JpegEncoder::new_with_quality(file, 95)

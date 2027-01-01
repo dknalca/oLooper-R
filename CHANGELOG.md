@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased — v0.9.4 en preparación
+## 0.9.4 — oLooper-R para macOS Intel (experimental)
 
 - Mostrar los dos controles MIDI de cada acción en columnas independientes.
 - Aprender o sustituir individualmente el control de cada columna MIDI.
@@ -20,6 +20,13 @@
 - Subir el límite de duración de práctica a 16:00.
 - Integrar actualizaciones de dependencias y seguridad de la rama principal;
   mantener el detector de loops de 0.9.3 sin la corrección por orden de pistas.
+- Guardar localmente el tiempo de práctica de forma optativa y mostrar la racha
+  de días consecutivos junto al contador.
+- Añadir estadísticas por periodos de 7, 30 y 90 días, con gráfica diaria,
+  comparación con el periodo anterior, media y mejor día.
+- La app publicada es una compilación experimental sin firma ni notarización
+  para Mac Intel. Apple Silicon, Windows y dispositivos físicos requieren
+  validación independiente.
 
 ## 0.9.2 — macOS Universal 2
 

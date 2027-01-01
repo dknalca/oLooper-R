@@ -40,6 +40,11 @@ conceder trofeos o logros visuales.
 - La ventana muestra una gráfica de minutos por día (7, 30 o 90 días), el
   total, los días con práctica y la media por día practicado. La gráfica
   se prepara al abrir la ventana o cambiar de período.
+  La escala se ajusta al rango visible; las barras permiten consultar cada
+  día con el ratón o con las flechas al enfocar la gráfica. El resumen muestra
+  la proporción de días con práctica y el día con más tiempo registrado.
+  También compara el total con los 7, 30 o 90 días inmediatamente anteriores,
+  según el rango elegido. El periodo actual incluye el día en curso.
 - Una llama junto a Práctica muestra los días consecutivos con al menos un
   minuto registrado. Si hoy aún no cumple la meta, la racha puede terminar
   ayer. Un día vacío separa dos rachas. El ejemplo no altera el contador.
