@@ -15,6 +15,8 @@ Prototipo de reproductor y biblioteca de loops con interfaz nativa Slint y núcl
 
 ## Descarga
 
+- [oLooper-R 0.9.4 para macOS Intel y Windows x64](https://github.com/dknalca/oLooper-R/releases/tag/v0.9.4):
+  app para Mac Intel y ZIP portable para Windows; ambos experimentales.
 - [oLooper-R 0.9.2 para macOS Intel y Apple Silicon](https://github.com/dknalca/oLooper-R/releases/tag/v0.9.2):
   paquete Universal 2, sin firmar ni notarizar; requiere macOS 11 o posterior.
 - [oLooper-R 0.9.1 para Windows x64](https://github.com/dknalca/oLooper-R/releases/tag/v0.9.1):
@@ -96,7 +98,10 @@ cargo test --locked --manifest-path crates/olooper-slint/Cargo.toml
 cargo test --locked --manifest-path crates/olooper-tablist-wry/Cargo.toml
 ```
 
-La aplicación sigue siendo experimental. MIDI, dispositivos de audio y Windows requieren validación física. Los paquetes macOS no están firmados ni notarizados. No existen actualmente flujos de publicación automatizados.
+La aplicación sigue siendo experimental. El comportamiento de Windows,
+dispositivos de audio y MIDI requiere validación física. Los paquetes no están
+firmados; macOS tampoco está notarizado. La publicación del ZIP de prueba de
+Windows se ejecuta manualmente desde GitHub Actions.
 
 Para más detalles sobre funciones, seguridad y limitaciones, consulta
 [el prototipo Slint](docs/prototipo-slint.md) y el

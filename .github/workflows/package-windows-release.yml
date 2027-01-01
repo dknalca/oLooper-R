@@ -1,0 +1,59 @@
+name: Package Windows test release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: v0.9.4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Build and package portable Windows x64
+        shell: pwsh
+        run: .\scripts\build-windows-portable.ps1
+      - name: Verify the portable archive
+        shell: pwsh
+        run: |
+          $archive = "dist/installers/oLooper-R-0.9.4-windows-x64-portable.zip"
+          if (-not (Test-Path $archive)) { throw "Portable ZIP was not created." }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $archive))
+          try {
+            $names = @($zip.Entries | ForEach-Object { $_.FullName })
+            foreach ($required in @("oLooper-R.exe", "oLooper-Tablist.exe", "LEEME.txt", "SLINT-LICENSE.md")) {
+              if (-not ($names | Where-Object { $_ -match "(^|/)$([regex]::Escape($required))$" })) {
+                throw "Portable ZIP is missing $required."
+              }
+            }
+          } finally {
+            $zip.Dispose()
+          }
+      - name: Upload to the 0.9.4 release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $archive = "dist/installers/oLooper-R-0.9.4-windows-x64-portable.zip"
+          gh release upload v0.9.4 $archive --repo $env:GITHUB_REPOSITORY --clobber
+          $notes = @"
+          ## oLooper-R 0.9.4 (experimental)
+
+          - Native Slint interface and improvements to navigation, importing and performance.
+          - Optional local practice history, daily streaks and 7-, 30- and 90-day statistics with period comparisons.
+          - Intel macOS application and a portable Windows x64 ZIP for testing.
+
+          ### Downloads and compatibility
+
+          - **macOS Intel:** unsigned and not notarized. Apple Silicon is not validated by this build.
+          - **Windows x64 portable:** experimental and unsigned. Extract the full ZIP and launch `oLooper-R.exe`. Tablist requires Microsoft Edge WebView2 Runtime and an internet connection.
+
+          Windows GUI behavior, physical audio/MIDI, and Apple Silicon have not been independently validated. Use a copy of your library for testing; opening it can apply migrations or recovery.
+          "@
+          $notes | Set-Content -Path release-notes.md -Encoding utf8
+          gh release edit v0.9.4 --repo $env:GITHUB_REPOSITORY --title "oLooper-R 0.9.4 — macOS Intel + Windows x64 (experimental)" --notes-file release-notes.md

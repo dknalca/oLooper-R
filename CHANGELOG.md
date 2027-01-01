@@ -24,9 +24,9 @@
   de días consecutivos junto al contador.
 - Añadir estadísticas por periodos de 7, 30 y 90 días, con gráfica diaria,
   comparación con el periodo anterior, media y mejor día.
-- La app publicada es una compilación experimental sin firma ni notarización
-  para Mac Intel. Apple Silicon, Windows y dispositivos físicos requieren
-  validación independiente.
+- Se publican paquetes experimentales sin firma para Mac Intel y Windows x64
+  portable. Apple Silicon, el comportamiento de Windows y los dispositivos
+  físicos requieren validación independiente; macOS no está notarizado.
 
 ## 0.9.2 — macOS Universal 2
 
