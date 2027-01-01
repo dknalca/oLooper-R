@@ -44,14 +44,14 @@ jobs:
 
           - Native Slint interface and improvements to navigation, importing and performance.
           - Optional local practice history, daily streaks and 7-, 30- and 90-day statistics with period comparisons.
-          - Intel macOS application and a portable Windows x64 ZIP for testing.
+          - macOS Universal 2 application and a portable Windows x64 ZIP for testing.
 
           ### Downloads and compatibility
 
-          - **macOS Intel:** unsigned and not notarized. Apple Silicon is not validated by this build.
+          - **macOS Universal 2:** unsigned and not notarized. Contains Intel and Apple Silicon binaries, but Apple Silicon GUI behavior has not been independently validated.
           - **Windows x64 portable:** experimental and unsigned. Extract the full ZIP and launch `oLooper-R.exe`. Tablist requires Microsoft Edge WebView2 Runtime and an internet connection.
 
-          Windows GUI behavior, physical audio/MIDI, and Apple Silicon have not been independently validated. Use a copy of your library for testing; opening it can apply migrations or recovery.
+          Windows GUI behavior and physical audio/MIDI have not been independently validated. Use a copy of your library for testing; opening it can apply migrations or recovery.
           "@
           $notes | Set-Content -Path release-notes.md -Encoding utf8
-          gh release edit v0.9.4 --repo $env:GITHUB_REPOSITORY --title "oLooper-R 0.9.4 — macOS Intel + Windows x64 (experimental)" --notes-file release-notes.md
+          gh release edit v0.9.4 --repo $env:GITHUB_REPOSITORY --title "oLooper-R 0.9.4 — macOS Universal 2 + Windows x64 (experimental)" --notes-file release-notes.md

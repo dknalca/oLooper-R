@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.9.4 — oLooper-R para macOS Intel (experimental)
+## 0.9.4 — oLooper-R para macOS y Windows (experimental)
 
 - Mostrar los dos controles MIDI de cada acción en columnas independientes.
 - Aprender o sustituir individualmente el control de cada columna MIDI.
@@ -24,9 +24,10 @@
   de días consecutivos junto al contador.
 - Añadir estadísticas por periodos de 7, 30 y 90 días, con gráfica diaria,
   comparación con el periodo anterior, media y mejor día.
-- Se publican paquetes experimentales sin firma para Mac Intel y Windows x64
-  portable. Apple Silicon, el comportamiento de Windows y los dispositivos
-  físicos requieren validación independiente; macOS no está notarizado.
+- Se publican paquetes experimentales sin firma: macOS Universal 2 (Intel y
+  Apple Silicon) y Windows x64 portable. La interfaz en Apple Silicon, Windows
+  y los dispositivos físicos requieren validación independiente; macOS no está
+  notarizado.
 
 ## 0.9.2 — macOS Universal 2
 
